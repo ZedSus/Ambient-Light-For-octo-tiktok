@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Ambient Light</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true"><span></span></div>
+      <div class="heading">
+        <p class="eyebrow">TIKTOK OCTO · PLUGIN</p>
+        <h1>Ambient Light</h1>
+        <p class="subtitle">Размытое видео на фоне интерфейса</p>
+      </div>
+      <span class="version">V1.0.0</span>
+    </header>
+
+    <section class="hero-card" aria-label="Состояние Ambient Light">
+      <div class="hero-copy">
+        <span class="eyebrow">ЭФФЕКТ</span>
+        <h2>Подсветка плеера</h2>
+        <p>Текущий видеокадр отображается позади интерфейса и плавно размывается.</p>
+      </div>
+      <label class="switch" aria-label="Включить Ambient Light">
+        <input id="enabled" type="checkbox">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </label>
+      <div class="status-line">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="status-text">Подключение…</span>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ВНЕШНИЙ ВИД</span>
+          <h2>Фон и эффект</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">✦</span>
+      </div>
+
+      <div class="range-setting">
+        <div class="range-head"><label for="brightness">Яркость</label><output id="brightness-value">100%</output></div>
+        <input id="brightness" type="range" min="0" max="200" step="1" value="100">
+        <div class="range-scale"><span>0%</span><span>200%</span></div>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="blur">Размытие</label><output id="blur-value">42 px</output></div>
+        <input id="blur" type="range" min="4" max="120" step="1" value="42">
+        <div class="range-scale"><span>Мягкое</span><span>Широкое</span></div>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="opacity">Непрозрачность</label><output id="opacity-value">78%</output></div>
+        <input id="opacity" type="range" min="0" max="100" step="1" value="78">
+        <div class="range-scale"><span>0%</span><span>100%</span></div>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="saturation">Насыщенность</label><output id="saturation-value">135%</output></div>
+        <input id="saturation" type="range" min="0" max="200" step="1" value="135">
+        <div class="range-scale"><span>0%</span><span>200%</span></div>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="glow_intensity">Интенсивность свечения</label><output id="glow_intensity-value">70%</output></div>
+        <input id="glow_intensity" type="range" min="0" max="100" step="1" value="70">
+        <div class="range-scale"><span>0%</span><span>100%</span></div>
+      </div>
+      <div class="range-setting last-range">
+        <div class="range-head"><label for="animation_speed">Скорость анимации</label><output id="animation_speed-value">1.0×</output></div>
+        <input id="animation_speed" type="range" min="0.25" max="2.5" step="0.05" value="1">
+        <div class="range-scale"><span>Плавнее</span><span>Быстрее</span></div>
+      </div>
+    </section>
+
+
+    <section class="settings-card shadow-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ТЕНЬ ВИДЕО</span>
+          <h2>Чёрная тень под видео</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">◒</span>
+      </div>
+      <p class="helper-note">Чистая чёрная тень (#000000) действует и на подложку плеера, и на общий фон Ambient Light.</p>
+      <div class="range-setting">
+        <div class="range-head"><label for="video_shadow_opacity">Непрозрачность тени</label><output id="video_shadow_opacity-value">68%</output></div>
+        <input id="video_shadow_opacity" type="range" min="0" max="100" step="1" value="68">
+        <div class="range-scale"><span>0%</span><span>100%</span></div>
+      </div>
+      <div class="range-setting last-range">
+        <div class="range-head"><label for="video_shadow_blur">Размытие тени</label><output id="video_shadow_blur-value">36 px</output></div>
+        <input id="video_shadow_blur" type="range" min="0" max="120" step="1" value="36">
+        <div class="range-scale"><span>Резкая</span><span>Мягкая</span></div>
+      </div>
+    </section>
+
+    <section class="settings-card comments-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">КОММЕНТАРИИ</span>
+          <h2>Ambient Light в комментариях</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">☷</span>
+      </div>
+      <label class="comment-toggle" for="comments_enabled">
+        <span class="comment-toggle-copy"><strong>Включить эффект</strong><small>Общий Ambient Light будет виден под комментариями</small></span>
+        <input id="comments_enabled" type="checkbox" checked>
+      </label>
+      <p class="helper-note">Подложки панели временно становятся прозрачными. Текст, аватарки, фотографии и кнопки остаются исходными элементами TikTok.</p>
+    </section>
+
+    <section class="settings-card controls-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ЭЛЕМЕНТЫ ПЛЕЕРА</span>
+          <h2>Прозрачные подложки иконок</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">⌁</span>
+      </div>
+      <label class="comment-toggle" for="hide_video_arrow_backgrounds_v2">
+        <span class="comment-toggle-copy"><strong>Убрать квадраты под стрелками</strong><small>Оставить только иконки перелистывания видео</small></span>
+        <input id="hide_video_arrow_backgrounds_v2" type="checkbox" checked>
+      </label>
+      <label class="comment-toggle" for="hide_more_icon_background_v2">
+        <span class="comment-toggle-copy"><strong>Убрать подложку троеточия</strong><small>Оставить только иконку дополнительных действий</small></span>
+        <input id="hide_more_icon_background_v2" type="checkbox" checked>
+      </label>
+      <p class="helper-note">Отключи переключатель, чтобы вернуть исходную подложку соответствующей кнопки.</p>
+    </section>
+
+    <section class="settings-card color-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ЦВЕТ</span>
+          <h2>Источник цвета</h2>
+        </div>
+        <span class="color-orb" aria-hidden="true"></span>
+      </div>
+      <div class="mode-options" role="group" aria-label="Источник цвета">
+        <label class="mode-option"><input type="radio" name="color_mode" value="auto" checked><span class="mode-content"><strong>Автоматически</strong><small>Анализировать видеокадр</small></span><span class="radio-dot"></span></label>
+        <label class="mode-option"><input type="radio" name="color_mode" value="fixed"><span class="mode-content"><strong>Фиксированный</strong><small>Использовать выбранный оттенок</small></span><span class="radio-dot"></span></label>
+      </div>
+      <div id="fixed-color-row" class="fixed-color-row" hidden>
+        <label for="fixed_color">Цвет подсветки</label>
+        <input id="fixed_color" type="color" value="#9B83FF">
+      </div>
+      <p class="helper-note">При блокировке чтения Canvas автоматически используется запасной цвет.</p>
+    </section>
+
+    <section class="settings-card performance-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ПРОИЗВОДИТЕЛЬНОСТЬ</span>
+          <h2>Производительность</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">◷</span>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="fps">FPS Ambient Light</label><output id="fps-value">8 FPS</output></div>
+        <input id="fps" type="range" min="1" max="60" step="1" value="8">
+        <div class="range-scale"><span>1 FPS · меньше нагрузка</span><span>60 FPS · плавнее</span></div>
+      </div>
+      <div class="range-setting last-range">
+        <div class="range-head"><label for="analysis_interval">Интервал анализа кадров</label><output id="analysis_interval-value">500 мс</output></div>
+        <input id="analysis_interval" type="range" min="250" max="2000" step="50" value="500">
+        <div class="range-scale"><span>Чаще</span><span>Экономнее</span></div>
+      </div>
+      <p class="helper-note">FPS управляет частотой перерисовки Ambient Light и Canvas (1–60). Значение 8 FPS выбрано по умолчанию для снижения нагрузки. Интервал анализа отдельно задаёт частоту смены цвета.</p>
+    </section>
+
+
+    <section class="settings-card size-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">МАСШТАБИРОВАНИЕ</span>
+          <h2>Размер фонового видео</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">▧</span>
+      </div>
+      <label class="select-label" for="size_mode">Режим отображения</label>
+      <select id="size_mode" class="mode-select">
+        <option value="fullscreen">На весь экран</option>
+        <option value="cover">Заполнить</option>
+        <option value="stretch">Растянуть</option>
+        <option value="contain">Вписать целиком</option>
+      </select>
+      <p class="helper-note">«Заполнить» немного увеличивает и обрезает края. «Растянуть» меняет пропорции. «Вписать целиком» сохраняет весь кадр.</p>
+    </section>
+
+    <section class="settings-card author-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">АВТОР</span>
+          <h2>@Zedsussy</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">✦</span>
+      </div>
+      <p class="helper-note">Автор плагина Ambient Light.</p>
+      <p class="author-disclaimer">Код написан нейросетью и в основном создавался для использования автором.</p>
+    </section>
+    <footer class="footer"><span>Ambient Light для TikTok Octo</span><span>V1.0.0</span></footer>
+  </main>
+  <script src="panel.js"></script>
+</body>
+</html>
