@@ -116,7 +116,19 @@
     if (themeButton) themeButton.addEventListener('click', () => chooseDimmingMode('theme'));
     for (const key of ['shadows_enabled', 'video_shadow_enabled', 'backdrop_shadow_enabled']) {
       const input = document.getElementById(key);
-      if (input) input.addEventListener('change', (event) => send(key, event.target.checked));
+      if (!input) continue;
+      input.addEventListener('change', (event) => {
+        const enabled = event.target.checked;
+        // Turning an individual shadow back on also lifts the global OFF switch.
+        // This keeps the individual control immediately useful after "all shadows off".
+        if (enabled && key !== 'shadows_enabled' && !state.shadows_enabled) {
+          state.shadows_enabled = true;
+          const master = document.getElementById('shadows_enabled');
+          if (master) master.checked = true;
+          send('shadows_enabled', true);
+        }
+        send(key, enabled);
+      });
     }
     for (const key of ids) {
       const input = document.getElementById(key);

@@ -32,9 +32,29 @@
   outline: 0 !important;
   transition: opacity 180ms ease;
 }
+.octo-ambient-light-video-shadow {
+  position: fixed !important;
+  z-index: 2147482990 !important;
+  display: block !important;
+  visibility: visible !important;
+  box-sizing: border-box !important;
+  border: 0 !important;
+  outline: 0 !important;
+  background: transparent !important;
+  pointer-events: none !important;
+  opacity: 0;
+  overflow: visible !important;
+  will-change: left, top, width, height, opacity, box-shadow;
+  transition: opacity 100ms linear;
+  mix-blend-mode: normal !important;
+  transform: none !important;
+  contain: none !important;
+  clip-path: none !important;
+  filter: none !important;
+}
 .octo-ambient-light-background-shadow {
   position: fixed !important;
-  z-index: 2 !important;
+  z-index: 2147482989 !important;
   left: 0;
   top: 0;
   width: 0;

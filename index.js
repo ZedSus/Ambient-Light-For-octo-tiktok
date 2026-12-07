@@ -163,9 +163,9 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   const incoming = args && args.settings ? args.settings : {};
   const incomingThemeColor = args && typeof args.themeColor === 'string' ? args.themeColor : '#8d7cff';
   const existing = globalThis.__octoAmbientLightController;
-  if (existing && existing.__octoAmbientLightBuild === '1.0.1-fix10-unified-shadows-theme-dimming') {
+  if (existing && existing.__octoAmbientLightBuild === '1.0.1-fix12-shadow-root-layer') {
     existing.update(incoming, incomingThemeColor);
-    return { ok: true, updated: true, controllerBuild: '1.0.1-fix10-unified-shadows-theme-dimming' };
+    return { ok: true, updated: true, controllerBuild: '1.0.1-fix12-shadow-root-layer' };
   }
   // A page controller survives plugin-file updates while TikTok stays open.
   // Never keep an older closure: stop it cleanly and install this build.
@@ -212,6 +212,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   let lastRect = null;
   let lastShadowRect = null;
   let shadowVisible = false;
+  let lastVideoShadowRect = null;
+  let videoShadowVisible = false;
   let frameStamp = 0;
   let paintedRectCache = null;
   let detailRouteCache = null;
@@ -253,6 +255,12 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   backgroundShadow.id = 'octo-ambient-light-background-shadow';
   backgroundShadow.className = 'octo-ambient-light-background-shadow';
   backgroundShadow.setAttribute('aria-hidden', 'true');
+  const staleVideoShadow = document.getElementById('octo-ambient-light-video-shadow');
+  if (staleVideoShadow && staleVideoShadow.parentNode) staleVideoShadow.parentNode.removeChild(staleVideoShadow);
+  const videoShadow = document.createElement('div');
+  videoShadow.id = 'octo-ambient-light-video-shadow';
+  videoShadow.className = 'octo-ambient-light-video-shadow';
+  videoShadow.setAttribute('aria-hidden', 'true');
   layer.appendChild(backgroundFallback);
   layer.appendChild(backgroundCanvas);
   const layerHost = document.body || document.documentElement;
@@ -260,10 +268,30 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   else layerHost.appendChild(layer);
   // A single, video-sized fixed element avoids a second full-viewport
   // compositing plane. It is pointer-transparent and paints only its shadow.
-  const shadowHost = document.body || document.documentElement;
+  // Keep the shadow planes as direct children of <html>, not <body> or the
+  // TikTok app root. TikTok can apply transforms, containment and overflow rules
+  // to body/app wrappers; those must not clip or reposition a viewport shadow.
+  const shadowHost = document.documentElement || document.body;
   shadowHost.appendChild(backgroundShadow);
+  shadowHost.appendChild(videoShadow);
+  videoShadow.style.setProperty('position', 'fixed', 'important');
+  videoShadow.style.setProperty('z-index', '2147482990', 'important');
+  videoShadow.style.setProperty('display', 'block', 'important');
+  videoShadow.style.setProperty('visibility', 'visible', 'important');
+  videoShadow.style.setProperty('overflow', 'visible', 'important');
+  videoShadow.style.setProperty('pointer-events', 'none', 'important');
+  videoShadow.style.setProperty('background', 'transparent', 'important');
+  videoShadow.style.setProperty('border', '0', 'important');
+  videoShadow.style.setProperty('outline', '0', 'important');
+  videoShadow.style.setProperty('filter', 'none', 'important');
+  videoShadow.style.setProperty('transform', 'none', 'important');
+  videoShadow.style.setProperty('contain', 'none', 'important');
+  videoShadow.style.setProperty('clip-path', 'none', 'important');
+  videoShadow.style.setProperty('opacity', '0', 'important');
+  videoShadow.style.setProperty('box-sizing', 'border-box', 'important');
+  videoShadow.style.setProperty('transition', 'opacity 100ms linear', 'important');
   backgroundShadow.style.setProperty('position', 'fixed', 'important');
-  backgroundShadow.style.setProperty('z-index', '2', 'important');
+  backgroundShadow.style.setProperty('z-index', '2147482989', 'important');
   backgroundShadow.style.setProperty('clip-path', 'none', 'important');
   backgroundShadow.style.setProperty('overflow', 'visible', 'important');
   backgroundShadow.style.setProperty('pointer-events', 'none', 'important');
@@ -2502,31 +2530,85 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
   }
 
+  function hideVideoShadowOverlay() {
+    if (videoShadow) videoShadow.style.setProperty('opacity', '0', 'important');
+    videoShadowVisible = false;
+    lastVideoShadowRect = null;
+  }
   function restoreVideoShadowFilter(video) {
-    if (!video) return;
-    const saved = videoShadowStyle.get(video);
-    if (!saved) return;
-    if (saved.filter) video.style.setProperty('filter', saved.filter, saved.filterPriority);
-    else video.style.removeProperty('filter');
-    videoShadowStyle.delete(video);
-    if (shadowedVideo === video) shadowedVideo = null;
+    if (video) {
+      const saved = videoShadowStyle.get(video);
+      if (saved) {
+        if (saved.filter) video.style.setProperty('filter', saved.filter, saved.filterPriority);
+        else video.style.removeProperty('filter');
+        videoShadowStyle.delete(video);
+      }
+      if (shadowedVideo === video) shadowedVideo = null;
+    } else if (shadowedVideo) {
+      const saved = videoShadowStyle.get(shadowedVideo);
+      if (saved) {
+        if (saved.filter) shadowedVideo.style.setProperty('filter', saved.filter, saved.filterPriority);
+        else shadowedVideo.style.removeProperty('filter');
+        videoShadowStyle.delete(shadowedVideo);
+      }
+      shadowedVideo = null;
+    }
+    hideVideoShadowOverlay();
   }
   function applyVideoShadowFilter(video, opacity, blur) {
-    if (!video || !video.isConnected) return;
-    if (shadowedVideo && shadowedVideo !== video) restoreVideoShadowFilter(shadowedVideo);
-    let saved = videoShadowStyle.get(video);
-    if (!saved) {
-      const style = video.style;
-      saved = {
-        filter: style.getPropertyValue('filter'),
-        filterPriority: style.getPropertyPriority('filter')
-      };
-      videoShadowStyle.set(video, saved);
+    if (!video || !video.isConnected) {
+      hideVideoShadowOverlay();
+      shadowedVideo = null;
+      return;
     }
+    if (shadowedVideo && shadowedVideo !== video) restoreVideoShadowFilter(shadowedVideo);
+
+    // Render outside the TikTok DOM tree. Applying filter: drop-shadow() to the
+    // <video> itself gets clipped by TikTok's overflow:hidden player wrappers.
+    // This fixed, transparent viewport element is not clipped by those wrappers.
+    const painted = getPaintedVideoRect(video) || videoSourceRect(video);
+    const clip = visibleClipRect(video);
+    if (!painted || !clip || clip.width < 40 || clip.height < 40) {
+      hideVideoShadowOverlay();
+      shadowedVideo = video;
+      return;
+    }
+    const left = Math.max(painted.left, clip.left);
+    const top = Math.max(painted.top, clip.top);
+    const right = Math.min(painted.right, clip.right);
+    const bottom = Math.min(painted.bottom, clip.bottom);
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 40 || height < 40 || right < 0 || bottom < 0 || left > window.innerWidth || top > window.innerHeight) {
+      hideVideoShadowOverlay();
+      shadowedVideo = video;
+      return;
+    }
+
+    const safeBlur = Math.max(1, Math.min(120, Number(blur) || 0));
+    const alpha = Math.max(0, Math.min(1, Number(opacity) || 0));
+    const offset = Math.max(5, Math.round(safeBlur * 0.42));
+    const spread = Math.max(1, Math.round(safeBlur * 0.08));
+    const style = videoShadow.style;
+    const values = [left, top, width, height, safeBlur, offset, spread, alpha];
+    const changed = !lastVideoShadowRect || values.some((value, index) =>
+      Math.abs(value - lastVideoShadowRect[index]) > (index < 4 ? 1 : 0.001));
+    if (changed) {
+      style.setProperty('left', left.toFixed(1) + 'px', 'important');
+      style.setProperty('top', top.toFixed(1) + 'px', 'important');
+      style.setProperty('width', width.toFixed(1) + 'px', 'important');
+      style.setProperty('height', height.toFixed(1) + 'px', 'important');
+      const radius = getComputedStyle(video).borderRadius || '0px';
+      style.setProperty('border-radius', radius, 'important');
+      style.setProperty('box-shadow',
+        '0 0 ' + safeBlur + 'px ' + spread + 'px rgba(0, 0, 0, ' + alpha.toFixed(3) + '), ' +
+        '0 ' + offset + 'px ' + safeBlur + 'px rgba(0, 0, 0, ' + (alpha * 0.9).toFixed(3) + ')',
+        'important');
+      lastVideoShadowRect = values;
+    }
+    style.setProperty('opacity', '1', 'important');
+    videoShadowVisible = true;
     shadowedVideo = video;
-    const offset = Math.max(6, Math.round(blur * 0.38));
-    const value = 'drop-shadow(0 ' + offset + 'px ' + Math.max(1, Math.round(blur)) + 'px rgba(0, 0, 0, ' + opacity.toFixed(3) + '))';
-    video.style.setProperty('filter', value, 'important');
   }
   // Find the outer painted player region, not only the tight wrapper that
   // TikTok places directly around the video backing. Some layouts add one or
@@ -2574,10 +2656,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         hostRect.right >= mediaRect.right - 4 && hostRect.bottom >= mediaRect.bottom - 4) return hostRect;
     return mediaRect;
   }
-  // The media itself receives a black drop-shadow and the independent viewport
-  // frame receives a second, wider shadow around the entire player background.
-  // This deliberately shadows both the video backing and the larger player
-  // region around it; it never uses the sampled Ambient Light colour.
+  // The video frame and its outer player backing use separate transparent
+  // viewport planes. The video plane is anchored to the painted media rectangle;
+  // the backing plane follows the selected outer player rectangle. Both remain
+  // black and independent from the sampled Ambient Light colour.
   function updateVideoShadow(video, knownRect) {
     const masterEnabled = config.shadows_enabled !== false;
     const videoEnabled = masterEnabled && config.video_shadow_enabled !== false;
@@ -2861,9 +2943,11 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         lastTickAt = now;
         frameStamp += 1;
         safeStep('shadow-host', () => {
-          const liveShadowHost = document.body || document.documentElement;
+          const liveShadowHost = document.documentElement || document.body;
           if (backgroundShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(backgroundShadow);
-          if (layer.parentNode !== (document.body || document.documentElement)) (document.body || document.documentElement).insertBefore(layer, (document.body || document.documentElement).firstChild);
+          if (videoShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(videoShadow);
+          const liveLayerHost = document.body || document.documentElement;
+          if (layer.parentNode !== liveLayerHost) liveLayerHost.insertBefore(layer, liveLayerHost.firstChild);
         });
         const nextHref = window.location.href;
         if (nextHref !== currentHref) {
@@ -3125,6 +3209,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
     if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
     if (backgroundShadow && backgroundShadow.parentNode) backgroundShadow.parentNode.removeChild(backgroundShadow);
+    if (videoShadow && videoShadow.parentNode) videoShadow.parentNode.removeChild(videoShadow);
     if (uiRoot && uiRootOriginal) {
       if (uiRootOriginal.position) uiRoot.style.setProperty('position', uiRootOriginal.position, uiRootOriginal.positionPriority);
       else uiRoot.style.removeProperty('position');
@@ -3134,7 +3219,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     try { sampleCanvas.width = 1; sampleCanvas.height = 1; backgroundCanvas.width = 1; backgroundCanvas.height = 1; } catch (_) {}
     if (globalThis.__octoAmbientLightController === controller) globalThis.__octoAmbientLightController = null;
   }
-  const controller = { __octoAmbientLightBuild: '1.0.1-fix10-unified-shadows-theme-dimming', update: update, stop: stop, refresh: refresh };
+  const controller = { __octoAmbientLightBuild: '1.0.1-fix12-shadow-root-layer', update: update, stop: stop, refresh: refresh };
   globalThis.__octoAmbientLightController = controller;
   styleBackground();
   if (!config.enabled) { stop(); return { ok: true, enabled: false }; }
@@ -3144,7 +3229,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
 
 const PAGE_NAVIGATE_CODE = String.raw`return (() => {
   const controller = globalThis.__octoAmbientLightController;
-  if (!controller || controller.__octoAmbientLightBuild !== '1.0.1-fix10-unified-shadows-theme-dimming') return false;
+  if (!controller || controller.__octoAmbientLightBuild !== '1.0.1-fix12-shadow-root-layer') return false;
   if (typeof controller.refresh === 'function') controller.refresh();
   return true;
 })()`;
@@ -3156,6 +3241,8 @@ const PAGE_STOP_CODE = String.raw`return (() => {
   if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
   const backgroundShadow = document.getElementById('octo-ambient-light-background-shadow');
   if (backgroundShadow && backgroundShadow.parentNode) backgroundShadow.parentNode.removeChild(backgroundShadow);
+  const videoShadow = document.getElementById('octo-ambient-light-video-shadow');
+  if (videoShadow && videoShadow.parentNode) videoShadow.parentNode.removeChild(videoShadow);
   document.querySelectorAll('img[data-octo-ambient-image-glow="1"]').forEach((image) => { image.style.removeProperty('filter'); image.style.removeProperty('transition'); image.removeAttribute('data-octo-ambient-image-glow'); });
   const staleShadowOverlay = document.getElementById('octo-ambient-light-shadow-overlay');
   if (staleShadowOverlay && staleShadowOverlay.parentNode) staleShadowOverlay.parentNode.removeChild(staleShadowOverlay);
