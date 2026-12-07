@@ -4,31 +4,35 @@
   const bridge = window.octoPanel;
   const ids = [
     'brightness', 'blur', 'opacity', 'saturation', 'glow_intensity',
-    'animation_speed', 'analysis_interval', 'fps', 'fixed_color', 'size_mode', 'video_shadow_opacity', 'video_shadow_blur',
+    'animation_speed', 'analysis_interval', 'fps', 'size_mode',
+    'shadow_opacity', 'shadow_blur',
+    'background_dimming', 'backdrop_dimming', 'comments_dimming',
   ];
   const defaults = {
-    enabled: true,
     brightness: 100,
     blur: 42,
     opacity: 78,
     saturation: 135,
     glow_intensity: 70,
     animation_speed: 1,
-    color_mode: 'auto',
-    fixed_color: '#9B83FF',
     analysis_interval: 500,
-    fps: 8,
+    fps: 20,
     size_mode: 'fullscreen',
-    video_shadow_opacity: 68,
-    video_shadow_blur: 36,
+    shadows_enabled: true,
+    video_shadow_enabled: true,
+    backdrop_shadow_enabled: true,
+    shadow_opacity: 68,
+    shadow_blur: 36,
     comments_enabled: true,
-    hide_video_arrow_backgrounds_v2: true,
-    hide_more_icon_background_v2: true,
+    dimming_mode: 'off',
+    background_dimming: 22,
+    backdrop_dimming: 22,
+    comments_dimming: 22,
   };
   let state = { ...defaults };
 
   function formatValue(key, value) {
-    if (key === 'blur' || key === 'video_shadow_blur') return Math.round(Number(value)) + ' px';
+    if (key === 'blur' || key === 'shadow_blur') return Math.round(Number(value)) + ' px';
     if (key === 'animation_speed') return Number(value).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + '×';
     if (key === 'analysis_interval') return Math.round(Number(value)) + ' мс';
     if (key === 'fps') return Math.round(Number(value)) + ' FPS';
@@ -37,30 +41,27 @@
 
   function updateSliderValue(key, value) {
     const output = document.getElementById(key + '-value');
-    if (output) output.value = formatValue(key, value);
-    if (output) output.textContent = formatValue(key, value);
+    if (!output) return;
+    const formatted = formatValue(key, value);
+    output.value = formatted;
+    output.textContent = formatted;
   }
 
   function render(next) {
     state = { ...defaults, ...(next || {}) };
-    const enabled = document.getElementById('enabled');
-    enabled.checked = Boolean(state.enabled);
     const commentsEnabled = document.getElementById('comments_enabled');
     if (commentsEnabled) commentsEnabled.checked = Boolean(state.comments_enabled);
-    const hideArrows = document.getElementById('hide_video_arrow_backgrounds_v2');
-    if (hideArrows) hideArrows.checked = Boolean(state.hide_video_arrow_backgrounds_v2);
-    const hideMore = document.getElementById('hide_more_icon_background_v2');
-    if (hideMore) hideMore.checked = Boolean(state.hide_more_icon_background_v2);
+    syncDimmingButtons();
+    for (const key of ['shadows_enabled', 'video_shadow_enabled', 'backdrop_shadow_enabled']) {
+      const input = document.getElementById(key);
+      if (input) input.checked = Boolean(state[key]);
+    }
     for (const key of ids) {
       const input = document.getElementById(key);
       if (!input) continue;
       input.value = state[key] ?? defaults[key];
       updateSliderValue(key, input.value);
     }
-    const mode = state.color_mode === 'fixed' ? 'fixed' : 'auto';
-    const radio = document.querySelector('input[name="color_mode"][value="' + mode + '"]');
-    if (radio) radio.checked = true;
-    document.getElementById('fixed-color-row').hidden = mode !== 'fixed';
     setStatusText(window.__ambientStatus || 'Настройки загружены');
   }
 
@@ -71,7 +72,7 @@
     if (dot) {
       let kind = 'waiting';
       if (status === 'Canvas недоступен — запасной цвет') kind = 'fallback';
-      else if (status === 'Подсветка активна' || status === 'Фиксированный цвет') kind = 'active';
+      else if (status === 'Подсветка активна') kind = 'active';
       else if (status === 'Выключено') kind = 'disabled';
       dot.dataset.state = kind;
     }
@@ -84,19 +85,39 @@
     }
   }
 
-  function bind() {
-    document.getElementById('enabled').addEventListener('change', (event) => {
-      send('enabled', event.target.checked);
-    });
-    const commentsEnabled = document.getElementById('comments_enabled');
-    if (commentsEnabled) commentsEnabled.addEventListener('change', (event) => {
-      send('comments_enabled', event.target.checked);
-    });
-    const hideArrows = document.getElementById('hide_video_arrow_backgrounds_v2');
-    if (hideArrows) hideArrows.addEventListener('change', (event) => send('hide_video_arrow_backgrounds_v2', event.target.checked));
-    const hideMore = document.getElementById('hide_more_icon_background_v2');
-    if (hideMore) hideMore.addEventListener('change', (event) => send('hide_more_icon_background_v2', event.target.checked));
+  function syncDimmingButtons() {
+    const blackButton = document.getElementById('dimming-black');
+    const themeButton = document.getElementById('dimming-theme');
+    const mode = state.dimming_mode || 'off';
+    if (blackButton) {
+      const active = mode === 'black';
+      blackButton.classList.toggle('active', active);
+      blackButton.setAttribute('aria-pressed', String(active));
+    }
+    if (themeButton) {
+      const active = mode === 'theme';
+      themeButton.classList.toggle('active', active);
+      themeButton.setAttribute('aria-pressed', String(active));
+    }
+  }
 
+  function chooseDimmingMode(mode) {
+    const next = state.dimming_mode === mode ? 'off' : mode;
+    send('dimming_mode', next);
+    syncDimmingButtons();
+  }
+
+  function bind() {
+    const commentsEnabled = document.getElementById('comments_enabled');
+    if (commentsEnabled) commentsEnabled.addEventListener('change', (event) => send('comments_enabled', event.target.checked));
+    const blackButton = document.getElementById('dimming-black');
+    const themeButton = document.getElementById('dimming-theme');
+    if (blackButton) blackButton.addEventListener('click', () => chooseDimmingMode('black'));
+    if (themeButton) themeButton.addEventListener('click', () => chooseDimmingMode('theme'));
+    for (const key of ['shadows_enabled', 'video_shadow_enabled', 'backdrop_shadow_enabled']) {
+      const input = document.getElementById(key);
+      if (input) input.addEventListener('change', (event) => send(key, event.target.checked));
+    }
     for (const key of ids) {
       const input = document.getElementById(key);
       if (!input) continue;
@@ -111,21 +132,14 @@
         input.addEventListener('change', () => send(key, input.value));
       }
     }
-
-
-
-    document.querySelectorAll('input[name="color_mode"]').forEach((radio) => {
-      radio.addEventListener('change', () => {
-        if (!radio.checked) return;
-        document.getElementById('fixed-color-row').hidden = radio.value !== 'fixed';
-        send('color_mode', radio.value);
-      });
-    });
   }
 
   function applyTheme(theme) {
     if (!theme) return;
     document.body.dataset.theme = theme.dark ? 'dark' : 'light';
+    const tokens = theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    const accent = tokens.primary || tokens.primaryContainer || tokens.secondary || tokens.tertiary;
+    if (typeof accent === 'string' && accent.trim()) document.documentElement.style.setProperty('--accent', accent.trim());
   }
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -142,11 +156,11 @@
       if (!data || typeof data !== 'object') return;
       if (data.type === 'state') {
         render(data.settings);
+        if (typeof data.themeColor === 'string' && data.themeColor) document.documentElement.style.setProperty('--accent', data.themeColor);
         if (data.status) {
           const labels = {
             active: 'Подсветка активна',
             fallback: 'Canvas недоступен — запасной цвет',
-            fixed: 'Фиксированный цвет',
             waiting: 'Ожидание видеоплеера',
             disabled: 'Выключено',
           };

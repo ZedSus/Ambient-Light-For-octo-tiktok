@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'">
   <title>Ambient Light</title>
   <link rel="stylesheet" href="panel.css">
 </head>
@@ -16,7 +17,7 @@
         <h1>Ambient Light</h1>
         <p class="subtitle">Размытое видео на фоне интерфейса</p>
       </div>
-      <span class="version">V1.0.0</span>
+      <span class="version">V1.0.1</span>
     </header>
 
     <section class="hero-card" aria-label="Состояние Ambient Light">
@@ -25,10 +26,6 @@
         <h2>Подсветка плеера</h2>
         <p>Текущий видеокадр отображается позади интерфейса и плавно размывается.</p>
       </div>
-      <label class="switch" aria-label="Включить Ambient Light">
-        <input id="enabled" type="checkbox">
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-      </label>
       <div class="status-line">
         <span id="status-dot" class="status-dot"></span>
         <span id="status-text">Подключение…</span>
@@ -65,7 +62,7 @@
         <div class="range-scale"><span>0%</span><span>200%</span></div>
       </div>
       <div class="range-setting">
-        <div class="range-head"><label for="glow_intensity">Интенсивность свечения</label><output id="glow_intensity-value">70%</output></div>
+        <div class="range-head"><label for="glow_intensity">Интенсивность подсветки</label><output id="glow_intensity-value">70%</output></div>
         <input id="glow_intensity" type="range" min="0" max="100" step="1" value="70">
         <div class="range-scale"><span>0%</span><span>100%</span></div>
       </div>
@@ -80,22 +77,68 @@
     <section class="settings-card shadow-card">
       <div class="section-heading">
         <div>
-          <span class="eyebrow">ТЕНЬ ВИДЕО</span>
-          <h2>Чёрная тень под видео</h2>
+          <span class="eyebrow">ОБЩИЕ НАСТРОЙКИ</span>
+          <h2>Тени</h2>
         </div>
         <span class="section-icon" aria-hidden="true">◒</span>
       </div>
-      <p class="helper-note">Чистая чёрная тень (#000000) действует и на подложку плеера, и на общий фон Ambient Light.</p>
+      <label class="comment-toggle" for="shadows_enabled">
+        <span class="comment-toggle-copy"><strong>Включить все тени</strong><small>Главный переключатель: отключает и тень под видео, и тень под подложкой</small></span>
+        <input id="shadows_enabled" type="checkbox" checked>
+      </label>
+
+      <div class="shadow-group">
+        <label class="comment-toggle" for="video_shadow_enabled">
+          <span class="comment-toggle-copy"><strong>Тень под видео</strong><small>Отдельно включает тень непосредственно под видеокадром</small></span>
+          <input id="video_shadow_enabled" type="checkbox" checked>
+        </label>
+        <label class="comment-toggle" for="backdrop_shadow_enabled">
+          <span class="comment-toggle-copy"><strong>Тень под подложкой</strong><small>Отдельно включает тень вокруг внешней области фона плеера</small></span>
+          <input id="backdrop_shadow_enabled" type="checkbox" checked>
+        </label>
+        <div class="range-setting">
+          <div class="range-head"><label for="shadow_opacity">Общая непрозрачность теней</label><output id="shadow_opacity-value">68%</output></div>
+          <input id="shadow_opacity" type="range" min="0" max="100" step="1" value="68">
+          <div class="range-scale"><span>Слабее</span><span>Сильнее</span></div>
+        </div>
+        <div class="range-setting last-range">
+          <div class="range-head"><label for="shadow_blur">Общее размытие теней</label><output id="shadow_blur-value">36 px</output></div>
+          <input id="shadow_blur" type="range" min="0" max="120" step="1" value="36">
+          <div class="range-scale"><span>Резче</span><span>Мягче</span></div>
+        </div>
+      </div>
+      <p class="helper-note">Общий переключатель отключает обе тени. Отдельные переключатели управляют тенью под видео и подложкой; сила и размытие у них общие.</p>
+    </section>
+
+    <section class="settings-card dimming-card">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">ДОПОЛНИТЕЛЬНЫЙ КОНТРОЛЬ</span>
+          <h2>Затемнение элементов</h2>
+        </div>
+        <span class="section-icon" aria-hidden="true">◐</span>
+      </div>
+      <div class="dimming-mode-buttons" role="group" aria-label="Режим затемнения">
+        <button id="dimming-black" class="mode-button" type="button" aria-pressed="false">Включить затемнение</button>
+        <button id="dimming-theme" class="mode-button" type="button" aria-pressed="false">Кастомизированное затемнение</button>
+      </div>
+      <p class="mode-caption">Чёрный режим затемняет нейтрально. Кастомизированный использует основной цвет текущей темы TikTok Octo.</p>
       <div class="range-setting">
-        <div class="range-head"><label for="video_shadow_opacity">Непрозрачность тени</label><output id="video_shadow_opacity-value">68%</output></div>
-        <input id="video_shadow_opacity" type="range" min="0" max="100" step="1" value="68">
-        <div class="range-scale"><span>0%</span><span>100%</span></div>
+        <div class="range-head"><label for="background_dimming">Общий фоновый Ambient Light</label><output id="background_dimming-value">22%</output></div>
+        <input id="background_dimming" type="range" min="0" max="80" step="1" value="22">
+        <div class="range-scale"><span>Без затемнения</span><span>Темнее</span></div>
+      </div>
+      <div class="range-setting">
+        <div class="range-head"><label for="backdrop_dimming">Подложка видео</label><output id="backdrop_dimming-value">22%</output></div>
+        <input id="backdrop_dimming" type="range" min="0" max="80" step="1" value="22">
+        <div class="range-scale"><span>Без затемнения</span><span>Темнее</span></div>
       </div>
       <div class="range-setting last-range">
-        <div class="range-head"><label for="video_shadow_blur">Размытие тени</label><output id="video_shadow_blur-value">36 px</output></div>
-        <input id="video_shadow_blur" type="range" min="0" max="120" step="1" value="36">
-        <div class="range-scale"><span>Резкая</span><span>Мягкая</span></div>
+        <div class="range-head"><label for="comments_dimming">Зона комментариев</label><output id="comments_dimming-value">22%</output></div>
+        <input id="comments_dimming" type="range" min="0" max="80" step="1" value="22">
+        <div class="range-scale"><span>Без затемнения</span><span>Темнее</span></div>
       </div>
+      <p class="helper-note">Нажми активный режим повторно, чтобы выключить затемнение. Уровень затемнения каждого слоя регулируется отдельно ниже.</p>
     </section>
 
     <section class="settings-card comments-card">
@@ -113,43 +156,9 @@
       <p class="helper-note">Подложки панели временно становятся прозрачными. Текст, аватарки, фотографии и кнопки остаются исходными элементами TikTok.</p>
     </section>
 
-    <section class="settings-card controls-card">
-      <div class="section-heading">
-        <div>
-          <span class="eyebrow">ЭЛЕМЕНТЫ ПЛЕЕРА</span>
-          <h2>Прозрачные подложки иконок</h2>
-        </div>
-        <span class="section-icon" aria-hidden="true">⌁</span>
-      </div>
-      <label class="comment-toggle" for="hide_video_arrow_backgrounds_v2">
-        <span class="comment-toggle-copy"><strong>Убрать квадраты под стрелками</strong><small>Оставить только иконки перелистывания видео</small></span>
-        <input id="hide_video_arrow_backgrounds_v2" type="checkbox" checked>
-      </label>
-      <label class="comment-toggle" for="hide_more_icon_background_v2">
-        <span class="comment-toggle-copy"><strong>Убрать подложку троеточия</strong><small>Оставить только иконку дополнительных действий</small></span>
-        <input id="hide_more_icon_background_v2" type="checkbox" checked>
-      </label>
-      <p class="helper-note">Отключи переключатель, чтобы вернуть исходную подложку соответствующей кнопки.</p>
-    </section>
+    
 
-    <section class="settings-card color-card">
-      <div class="section-heading">
-        <div>
-          <span class="eyebrow">ЦВЕТ</span>
-          <h2>Источник цвета</h2>
-        </div>
-        <span class="color-orb" aria-hidden="true"></span>
-      </div>
-      <div class="mode-options" role="group" aria-label="Источник цвета">
-        <label class="mode-option"><input type="radio" name="color_mode" value="auto" checked><span class="mode-content"><strong>Автоматически</strong><small>Анализировать видеокадр</small></span><span class="radio-dot"></span></label>
-        <label class="mode-option"><input type="radio" name="color_mode" value="fixed"><span class="mode-content"><strong>Фиксированный</strong><small>Использовать выбранный оттенок</small></span><span class="radio-dot"></span></label>
-      </div>
-      <div id="fixed-color-row" class="fixed-color-row" hidden>
-        <label for="fixed_color">Цвет подсветки</label>
-        <input id="fixed_color" type="color" value="#9B83FF">
-      </div>
-      <p class="helper-note">При блокировке чтения Canvas автоматически используется запасной цвет.</p>
-    </section>
+    
 
     <section class="settings-card performance-card">
       <div class="section-heading">
@@ -160,8 +169,8 @@
         <span class="section-icon" aria-hidden="true">◷</span>
       </div>
       <div class="range-setting">
-        <div class="range-head"><label for="fps">FPS Ambient Light</label><output id="fps-value">8 FPS</output></div>
-        <input id="fps" type="range" min="1" max="60" step="1" value="8">
+        <div class="range-head"><label for="fps">FPS Ambient Light</label><output id="fps-value">20 FPS</output></div>
+        <input id="fps" type="range" min="1" max="60" step="1" value="20">
         <div class="range-scale"><span>1 FPS · меньше нагрузка</span><span>60 FPS · плавнее</span></div>
       </div>
       <div class="range-setting last-range">
@@ -169,7 +178,7 @@
         <input id="analysis_interval" type="range" min="250" max="2000" step="50" value="500">
         <div class="range-scale"><span>Чаще</span><span>Экономнее</span></div>
       </div>
-      <p class="helper-note">FPS управляет частотой перерисовки Ambient Light и Canvas (1–60). Значение 8 FPS выбрано по умолчанию для снижения нагрузки. Интервал анализа отдельно задаёт частоту смены цвета.</p>
+      <p class="helper-note">FPS управляет частотой перерисовки Ambient Light и Canvas (1–60). Значение 20 FPS выбрано по умолчанию; 60 FPS доступно для максимально плавной работы. Интервал анализа отдельно задаёт частоту смены цвета.</p>
     </section>
 
 
@@ -202,7 +211,7 @@
       <p class="helper-note">Автор плагина Ambient Light.</p>
       <p class="author-disclaimer">Код написан нейросетью и в основном создавался для использования автором.</p>
     </section>
-    <footer class="footer"><span>Ambient Light для TikTok Octo</span><span>V1.0.0</span></footer>
+    <footer class="footer"><span>Ambient Light для TikTok Octo</span><span>V1.0.1</span></footer>
   </main>
   <script src="panel.js"></script>
 </body>

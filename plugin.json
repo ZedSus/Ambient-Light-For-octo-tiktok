@@ -1,10 +1,10 @@
 {
   "id": "app.octo.ambient-light",
   "name": "Ambient Light",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "minAppVersion": "0.5.0",
-  "description": "Ambient Light для TikTok: общий живой кадр вокруг видео и за интерфейсом страницы просмотра, стабильные прозрачные области комментариев и тень подложки и фона.",
+  "description": "Ambient Light для TikTok: динамическая подсветка видео, фотопостов и изображений в рекомендациях, а также отдельная чёрная тень под видеоплеером. Медиа обрабатываются непосредственно в браузере.",
   "author": "@Zedsussy",
   "license": "MIT",
   "source": "https://github.com/ZedSus/Ambient-Light-For-octo-tiktok",
@@ -15,13 +15,6 @@
     "ui:window"
   ],
   "settings": [
-    {
-      "key": "enabled",
-      "type": "boolean",
-      "title": "Ambient Light",
-      "description": "Включить динамическую подсветку вокруг видео.",
-      "default": true
-    },
     {
       "key": "brightness",
       "type": "number",
@@ -35,7 +28,7 @@
       "key": "blur",
       "type": "number",
       "title": "Размытие",
-      "description": "Радиус размытия свечения в пикселях.",
+      "description": "Радиус размытия фонового видео в пикселях.",
       "min": 4,
       "max": 120,
       "default": 42
@@ -44,7 +37,7 @@
       "key": "opacity",
       "type": "number",
       "title": "Непрозрачность",
-      "description": "Максимальная непрозрачность свечения.",
+      "description": "Максимальная непрозрачность фонового видео.",
       "min": 0,
       "max": 100,
       "default": 78
@@ -61,8 +54,8 @@
     {
       "key": "glow_intensity",
       "type": "number",
-      "title": "Интенсивность свечения",
-      "description": "Сила и распространение свечения вокруг плеера.",
+      "title": "Интенсивность подсветки",
+      "description": "Насколько сильно фоновое видео проявляется вокруг плеера.",
       "min": 0,
       "max": 100,
       "default": 70
@@ -77,30 +70,6 @@
       "default": 1
     },
     {
-      "key": "color_mode",
-      "type": "select",
-      "title": "Источник цвета",
-      "description": "Автоматический цвет из видеокадра или фиксированный цвет.",
-      "options": [
-        {
-          "value": "auto",
-          "label": "Автоматически"
-        },
-        {
-          "value": "fixed",
-          "label": "Фиксированный цвет"
-        }
-      ],
-      "default": "auto"
-    },
-    {
-      "key": "fixed_color",
-      "type": "color",
-      "title": "Фиксированный цвет",
-      "description": "Также используется как безопасный запасной цвет, если браузер блокирует Canvas.",
-      "default": "#9B83FF"
-    },
-    {
       "key": "analysis_interval",
       "type": "number",
       "title": "Частота анализа кадров",
@@ -113,10 +82,10 @@
       "key": "fps",
       "type": "number",
       "title": "FPS Ambient Light",
-      "description": "Частота обновления фонового кадра и Canvas. Низкое значение снижает нагрузку.",
+      "description": "Частота обновления фонового кадра и Canvas. Доступно до 60 FPS; высокие значения увеличивают нагрузку.",
       "min": 1,
       "max": 60,
-      "default": 8
+      "default": 20
     },
     {
       "key": "size_mode",
@@ -144,19 +113,40 @@
       "default": "fullscreen"
     },
     {
-      "key": "video_shadow_opacity",
+      "key": "shadows_enabled",
+      "type": "boolean",
+      "title": "Включить все тени",
+      "description": "Главный переключатель: отключает обе тени сразу.",
+      "default": true
+    },
+    {
+      "key": "video_shadow_enabled",
+      "type": "boolean",
+      "title": "Тень под видео",
+      "description": "Отдельно включает или выключает чёрную тень непосредственно от видеокадра.",
+      "default": true
+    },
+    {
+      "key": "backdrop_shadow_enabled",
+      "type": "boolean",
+      "title": "Тень под подложкой",
+      "description": "Отдельно включает или выключает тень вокруг внешней области фона видеоплеера.",
+      "default": true
+    },
+    {
+      "key": "shadow_opacity",
       "type": "number",
-      "title": "Непрозрачность тени под видео",
-      "description": "Сила тени под границами видеоплеера.",
+      "title": "Непрозрачность теней",
+      "description": "Общая непрозрачность тени под видео и под подложкой.",
       "min": 0,
       "max": 100,
       "default": 68
     },
     {
-      "key": "video_shadow_blur",
+      "key": "shadow_blur",
       "type": "number",
-      "title": "Размытие тени под видео",
-      "description": "Радиус размытия отдельной тени видеоплеера в пикселях.",
+      "title": "Размытие теней",
+      "description": "Общий радиус размытия тени под видео и под подложкой.",
       "min": 0,
       "max": 120,
       "default": 36
@@ -169,20 +159,54 @@
       "default": true
     },
     {
-      "key": "hide_video_arrow_backgrounds_v2",
-      "type": "boolean",
-      "title": "Убрать квадраты под стрелками",
-      "description": "Оставить только иконки перелистывания видео. Выключение восстанавливает исходную подложку.",
-      "default": true
+      "key": "dimming_mode",
+      "type": "select",
+      "title": "Режим затемнения",
+      "description": "Чёрное затемнение или цветное затемнение по палитре текущей темы Octo. Повторный клик по выбранному режиму выключает его.",
+      "options": [
+        {
+          "value": "off",
+          "label": "Выключено"
+        },
+        {
+          "value": "black",
+          "label": "Чёрное"
+        },
+        {
+          "value": "theme",
+          "label": "Кастомизированное"
+        }
+      ],
+      "default": "off"
     },
     {
-      "key": "hide_more_icon_background_v2",
-      "type": "boolean",
-      "title": "Убрать подложку троеточия",
-      "description": "Оставить только иконку дополнительных действий. Выключение восстанавливает исходную подложку.",
-      "default": true
+      "key": "background_dimming",
+      "type": "number",
+      "title": "Затемнение общего фона",
+      "description": "Насколько темнее будет полноэкранный Ambient Light.",
+      "min": 0,
+      "max": 80,
+      "default": 22
+    },
+    {
+      "key": "backdrop_dimming",
+      "type": "number",
+      "title": "Затемнение подложки видео",
+      "description": "Дополнительное затемнение подложки внутри области видеоплеера.",
+      "min": 0,
+      "max": 80,
+      "default": 22
+    },
+    {
+      "key": "comments_dimming",
+      "type": "number",
+      "title": "Затемнение зоны комментариев",
+      "description": "Дополнительное затемнение Ambient Light под панелью комментариев.",
+      "min": 0,
+      "max": 80,
+      "default": 22
     }
   ],
-  "changelog": "Стабилизирована открытая панель комментариев: новые блоки оформляются сразу, фоновый переход диалога больше не перекрывает Ambient Light.",
+  "changelog": "Общие непрозрачность и размытие для двух теней; отдельные переключатели тени видео и подложки и общий выключатель. Удалён дополнительный переключатель Ambient Light из окна настроек — включение контролируется TikTok Octo. Добавлены режимы чёрного и цветного затемнения по текущей теме Octo. Настроек: 19/20. Версия 1.0.1.",
   "icon": "icon.png"
 }

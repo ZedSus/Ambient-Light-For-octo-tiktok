@@ -10,16 +10,12 @@
   contain: strict;
 }
 #octo-ambient-light-layer .octo-ambient-light-fallback,
-#octo-ambient-light-layer .octo-ambient-light-background,
-#octo-ambient-light-layer .octo-ambient-light-tint {
-  position: fixed !important;
+#octo-ambient-light-layer .octo-ambient-light-background {
+  position: absolute !important;
   inset: 0 !important;
-  display: block !important;
-  width: 100vw !important;
-  height: 100vh !important;
-  pointer-events: none !important;
-}
-#octo-ambient-light-layer .octo-ambient-light-fallback {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
   z-index: 0;
   opacity: 0;
   transition: opacity 220ms ease;
@@ -36,15 +32,9 @@
   outline: 0 !important;
   transition: opacity 180ms ease;
 }
-#octo-ambient-light-layer .octo-ambient-light-tint {
-  z-index: 2;
-  opacity: 0;
-  mix-blend-mode: color;
-  transition: opacity 220ms ease;
-}
-#octo-ambient-light-layer .octo-ambient-light-background-shadow {
+.octo-ambient-light-background-shadow {
   position: fixed !important;
-  z-index: 3 !important;
+  z-index: 2 !important;
   left: 0;
   top: 0;
   width: 0;
@@ -56,30 +46,15 @@
   background: transparent !important;
   pointer-events: none !important;
   opacity: 0;
-  will-change: left, top, width, height, opacity, box-shadow;
+  overflow: visible !important;
+  will-change: left, top, width, height, opacity, background, box-shadow;
   transition: opacity 120ms ease;
   mix-blend-mode: normal !important;
+  transform: none !important;
+  contain: none !important;
+  clip-path: none !important;
+  filter: none !important;
 }
-#octo-ambient-light-layer .octo-ambient-light-glow {
-  position: fixed !important;
-  z-index: 4;
-  left: 0;
-  top: 0;
-  width: 0;
-  height: 0;
-  display: block;
-  box-sizing: border-box;
-  border: 0 !important;
-  outline: 0 !important;
-  background: transparent !important;
-  pointer-events: none !important;
-  opacity: 0;
-  will-change: left, top, width, height, opacity, box-shadow;
-  transition-property: left, top, width, height, border-radius, opacity, box-shadow;
-  transition-timing-function: cubic-bezier(.2, .75, .25, 1);
-  mix-blend-mode: screen;
-}
-
 /* The cover surface is inserted inside the player shell. It overlays TikTok's
    backdrop paint without mutating that backdrop, and stays below its children. */
 .octo-ambient-light-cover-host {
@@ -112,8 +87,7 @@
 }
 .octo-ambient-light-cover-fallback {
   z-index: 0 !important;
-  opacity: 0 !important;
-  background: transparent !important;
+  opacity: 0;
 }
 .octo-ambient-light-cover-canvas {
   z-index: 1 !important;
@@ -129,8 +103,9 @@
 }
 @media (prefers-reduced-motion: reduce) {
   #octo-ambient-light-layer .octo-ambient-light-background,
-  #octo-ambient-light-layer .octo-ambient-light-glow,
-  #octo-ambient-light-layer .octo-ambient-light-tint { transition-duration: 0ms !important; }
+  #octo-ambient-light-layer .octo-ambient-light-fallback {
+    transition: none;
+  }
 }
 
 
@@ -145,19 +120,7 @@
 .octo-ambient-light-cover-surface[data-cover-kind="comments-panel"] .octo-ambient-light-cover-fallback {
   border-radius: inherit;
 }
-.octo-ambient-light-video-shadow {
-  position: absolute !important;
-  z-index: 2 !important;
-  display: block !important;
-  pointer-events: none !important;
-  background: transparent !important;
-  opacity: 0;
-  transition: opacity 160ms ease;
-  will-change: left, top, width, height, box-shadow;
-}
-
-/* TikTok LIVE player shell uses DivRecommendLivePlayerContainer. Its host background
-   is covered by the same first-child canvas while video and LIVE controls remain above. */
+/* Player shells keep their own content stack; the video shadow is rendered by the viewport overlay. */
 .octo-ambient-light-cover-surface[data-cover-kind="player-container"] {
   z-index: -1 !important;
 }
@@ -217,7 +180,7 @@
 }
 
 
-/* v1.0.13: comment canvases must meet edge-to-edge without per-layer rounded seams. */
+/* Comment canvases meet edge-to-edge without per-layer rounded seams. */
 .octo-ambient-light-cover-surface[data-cover-kind^="comments-"] {
   border: 0 !important;
   outline: 0 !important;
@@ -260,28 +223,6 @@
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
-[data-octo-ambient-arrow-clear="1"],
-[data-octo-ambient-more-clear="1"] {
-  background: transparent !important;
-  background-color: transparent !important;
-  background-image: none !important;
-  border-color: transparent !important;
-  outline: none !important;
-  box-shadow: none !important;
-}
-[data-octo-ambient-arrow-clear="1"]::before,
-[data-octo-ambient-arrow-clear="1"]::after,
-[data-octo-ambient-more-clear="1"]::before,
-[data-octo-ambient-more-clear="1"]::after {
-  background: transparent !important;
-  background-color: transparent !important;
-  background-image: none !important;
-  border-color: transparent !important;
-  outline: none !important;
-  box-shadow: none !important;
-}
-
-
 /* Keep the viewer dialog backdrop transparent while preserving drawer motion.
    Only background paint transitions are removed by the controller. */
 [data-octo-ambient-comment-backdrop="1"] {
@@ -295,4 +236,41 @@
   background: transparent !important;
   background-color: transparent !important;
   background-image: none !important;
+}
+
+
+/* Remove only the painted bottom control strips measured on the video detail and LIVE pages. */
+[class*="DivVideoControlBottom"],
+[class*="DivPlayerControls"] {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-top-color: transparent !important;
+  box-shadow: none !important;
+}
+[class*="DivVideoControlBottom"]::before,
+[class*="DivVideoControlBottom"]::after,
+[class*="DivPlayerControls"]::before,
+[class*="DivPlayerControls"]::after {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+
+/* Keep Explore category tabs, but remove their opaque dark square backdrop. */
+#main-content-explore_page [class*="DivCategoryListWrapper"] {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+#main-content-explore_page [class*="DivCategoryListWrapper"]::before,
+#main-content-explore_page [class*="DivCategoryListWrapper"]::after {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
 }

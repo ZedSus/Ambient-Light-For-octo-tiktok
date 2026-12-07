@@ -2,7 +2,6 @@
 
 /* TikTok Octo Ambient Light — Octo Plugin API v1. */
 const PLUGIN_ID = 'app.octo.ambient-light';
-const PLUGIN_VERSION = '1.0.0';
 const STYLE_ID = 'octo-ambient-light-style';
 const WINDOW_ID = 'ambient-light-settings';
 const ROW_ID = 'ambient-light-settings-row';
@@ -16,16 +15,19 @@ const DEFAULTS = Object.freeze({
   saturation: 135,
   glow_intensity: 70,
   animation_speed: 1,
-  color_mode: 'auto',
-  fixed_color: '#9B83FF',
   analysis_interval: 500,
-  fps: 8,
+  fps: 20,
   size_mode: 'fullscreen',
-  video_shadow_opacity: 68,
-  video_shadow_blur: 36,
+  shadows_enabled: true,
+  video_shadow_enabled: true,
+  backdrop_shadow_enabled: true,
+  shadow_opacity: 68,
+  shadow_blur: 36,
   comments_enabled: true,
-  hide_video_arrow_backgrounds_v2: true,
-  hide_more_icon_background_v2: true,
+  dimming_mode: 'off',
+  background_dimming: 22,
+  backdrop_dimming: 22,
+  comments_dimming: 22,
 });
 
 const NUMERIC_RANGES = Object.freeze({
@@ -37,12 +39,16 @@ const NUMERIC_RANGES = Object.freeze({
   animation_speed: [0.25, 2.5],
   analysis_interval: [250, 2000],
   fps: [1, 60],
-  video_shadow_opacity: [0, 100],
-  video_shadow_blur: [0, 120],
+  shadow_opacity: [0, 100],
+  shadow_blur: [0, 120],
+  background_dimming: [0, 80],
+  backdrop_dimming: [0, 80],
+  comments_dimming: [0, 80],
 });
 
 let active = false;
 let currentSettings = { ...DEFAULTS };
+let currentThemeColor = '#8d7cff';
 let pageCss = '';
 let pageCssInstalled = false;
 let pageReady = false;
@@ -57,6 +63,7 @@ let offPageReady = null;
 let offPageNavigate = null;
 let offSettingsChange = null;
 let offSettingAction = null;
+let offThemeChange = null;
 
 function clamp(value, min, max) {
   const number = Number(value);
@@ -64,27 +71,64 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, number));
 }
 
+function extractThemeColor(theme) {
+  const tokens = theme && theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+  const preferred = theme && theme.dark
+    ? ['primaryContainer', 'primary', 'secondaryContainer', 'secondary', 'tertiary']
+    : ['primary', 'primaryContainer', 'secondary', 'secondaryContainer', 'tertiary'];
+  const normalized = new Map(Object.entries(tokens).map(([key, value]) => [String(key).replace(/[-_\s]/g, '').toLowerCase(), value]));
+  const candidates = preferred.map((name) => normalized.get(name.toLowerCase()));
+  for (const [key, value] of Object.entries(tokens)) if (/primary|secondary|tertiary|accent/i.test(key)) candidates.push(value);
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const color = candidate.trim();
+    if (/^#[0-9a-f]{3,8}$/i.test(color) || /^(rgb|hsl|hwb|lab|lch|oklab|oklch|color)\(/i.test(color)) return color;
+  }
+  return '#8d7cff';
+}
+
+async function refreshThemeColor(theme) {
+  try { currentThemeColor = extractThemeColor(theme || await octo.theme.get()); }
+  catch (error) { octo.log('[Ambient Light] Не удалось получить цвет темы Octo:', error); }
+  return currentThemeColor;
+}
+
 function normalizeSettings(values) {
   const source = values && typeof values === 'object' ? values : {};
   const next = { ...DEFAULTS };
 
-  next.enabled = typeof source.enabled === 'boolean' ? source.enabled : DEFAULTS.enabled;
+  // Plugin activation itself is managed by TikTok Octo; there is no duplicate panel switch.
+  next.enabled = true;
   for (const [key, range] of Object.entries(NUMERIC_RANGES)) {
     next[key] = clamp(source[key] ?? DEFAULTS[key], range[0], range[1]);
   }
-  next.color_mode = source.color_mode === 'fixed' ? 'fixed' : 'auto';
   next.size_mode = ['fullscreen', 'cover', 'stretch', 'contain'].includes(source.size_mode) ? source.size_mode : DEFAULTS.size_mode;
+  next.shadows_enabled = typeof source.shadows_enabled === 'boolean' ? source.shadows_enabled : DEFAULTS.shadows_enabled;
+  next.video_shadow_enabled = typeof source.video_shadow_enabled === 'boolean' ? source.video_shadow_enabled : DEFAULTS.video_shadow_enabled;
+  next.backdrop_shadow_enabled = typeof source.backdrop_shadow_enabled === 'boolean' ? source.backdrop_shadow_enabled : DEFAULTS.backdrop_shadow_enabled;
   next.comments_enabled = typeof source.comments_enabled === 'boolean' ? source.comments_enabled : DEFAULTS.comments_enabled;
-  next.hide_video_arrow_backgrounds_v2 = typeof source.hide_video_arrow_backgrounds_v2 === 'boolean' ? source.hide_video_arrow_backgrounds_v2 : DEFAULTS.hide_video_arrow_backgrounds_v2;
-  next.hide_more_icon_background_v2 = typeof source.hide_more_icon_background_v2 === 'boolean' ? source.hide_more_icon_background_v2 : DEFAULTS.hide_more_icon_background_v2;
-  next.fixed_color = typeof source.fixed_color === 'string' && /^#[0-9a-f]{6}$/i.test(source.fixed_color)
-    ? source.fixed_color
-    : DEFAULTS.fixed_color;
+  next.dimming_mode = ['off', 'black', 'theme'].includes(source.dimming_mode)
+    ? source.dimming_mode
+    : (source.dimming_enabled === true ? 'black' : DEFAULTS.dimming_mode);
   return next;
 }
 
 function readSettings() {
   currentSettings = normalizeSettings(octo.settings.get());
+}
+
+async function migrateFpsDefault() {
+  const marker = 'fps-default-20-migrated';
+  try {
+    if (await octo.storage.get(marker)) return;
+    const stored = octo.settings.get();
+    // 8 FPS was the previous built-in default. Move that legacy default to 20
+    // once, while preserving any other value the user had explicitly selected.
+    if (stored && Number(stored.fps) === 8) await octo.settings.set('fps', 20);
+    await octo.storage.set(marker, true);
+  } catch (error) {
+    octo.log('[Ambient Light] Не удалось обновить значение FPS по умолчанию:', error);
+  }
 }
 
 async function sendPanelState() {
@@ -95,6 +139,7 @@ async function sendPanelState() {
       type: 'state',
       settings: currentSettings,
       status: panelStatus,
+      themeColor: currentThemeColor,
     });
   } catch (error) {
     octo.log('[Ambient Light] Не удалось передать состояние панели:', error);
@@ -116,10 +161,11 @@ async function ensurePageCss() {
 
 const PAGE_APPLY_CODE = String.raw`return (() => {
   const incoming = args && args.settings ? args.settings : {};
+  const incomingThemeColor = args && typeof args.themeColor === 'string' ? args.themeColor : '#8d7cff';
   const existing = globalThis.__octoAmbientLightController;
-  if (existing && existing.__octoAmbientLightBuild === '1.0.0') {
-    existing.update(incoming);
-    return { ok: true, updated: true, controllerBuild: '1.0.0' };
+  if (existing && existing.__octoAmbientLightBuild === '1.0.1-fix10-unified-shadows-theme-dimming') {
+    existing.update(incoming, incomingThemeColor);
+    return { ok: true, updated: true, controllerBuild: '1.0.1-fix10-unified-shadows-theme-dimming' };
   }
   // A page controller survives plugin-file updates while TikTok stays open.
   // Never keep an older closure: stop it cleanly and install this build.
@@ -129,11 +175,15 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
 
   const defaults = {
     enabled: true, brightness: 100, blur: 42, opacity: 78, saturation: 135,
-    glow_intensity: 70, animation_speed: 1, color_mode: 'auto',
-    fixed_color: '#9B83FF', analysis_interval: 500, fps: 8, size_mode: 'fullscreen',
-    video_shadow_opacity: 68, video_shadow_blur: 36, comments_enabled: true, hide_video_arrow_backgrounds_v2: true, hide_more_icon_background_v2: true
+    glow_intensity: 70, animation_speed: 1,
+    analysis_interval: 500, fps: 20, size_mode: 'fullscreen',
+    shadows_enabled: true, video_shadow_enabled: true,
+    backdrop_shadow_enabled: true, shadow_opacity: 68, shadow_blur: 36,
+    comments_enabled: true,
+    dimming_mode: 'off', background_dimming: 22, backdrop_dimming: 22, comments_dimming: 22,
+    theme_dimming_color: '#8d7cff'
   };
-  const config = Object.assign({}, defaults, incoming);
+  const config = Object.assign({}, defaults, incoming, { enabled: true, theme_dimming_color: incomingThemeColor });
   let stopped = false;
   let rafId = 0;
   let frameTimerId = 0;
@@ -145,17 +195,44 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   let lastCoverFrameDrawn = -1;
   let lastCoverLayoutDrawAt = 0;
   let currentVideo = null;
+  let cachedDetailVideo = null;
   let currentIdentity = '';
+  let videoDomObserver = null;
+  let lastVideoDomMutationAt = 0;
+  let observedCurrentVideo = null;
+  let currentVideoMediaHandler = null;
+  let currentHref = window.location.href;
+  let forceVideoReselect = true;
   let lastVideoCandidateAt = 0;
+  let lastVideoSelectionScanAt = 0;
   let videoCandidateCount = 0;
   let blockedIdentity = '';
   let lastColor = null;
   let lastStatus = '';
   let lastRect = null;
-  let lastShadow = '';
+  let lastShadowRect = null;
+  let shadowVisible = false;
+  let frameStamp = 0;
+  let paintedRectCache = null;
+  let detailRouteCache = null;
+  let lastDrawnIdentity = '';
+  let lastDrawnTime = -1;
+  let watchdogId = 0;
   let lastCanvasError = '';
   let lastBackgroundError = '';
+  let backgroundBlockedIdentity = '';
+  let backgroundRetryAt = 0;
   let frameCount = 0;
+  let lastImageScanAt = 0;
+  let lastImageGlowCount = 0;
+  let lastPhotoSource = '';
+  let lastPhotoDrawAt = 0;
+  let commentsRefreshTimeout = 0;
+  let lastObservedVideoTime = 0;
+  let shadowedVideo = null;
+  const imageGlowEntries = new Map();
+  const imageGlowHostEntries = new Map();
+  const videoShadowStyle = new WeakMap();
   const SAMPLE_SIZE = 24;
   const sampleCanvas = document.createElement('canvas');
   sampleCanvas.width = SAMPLE_SIZE;
@@ -171,23 +248,27 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   const backgroundCanvas = document.createElement('canvas');
   backgroundCanvas.className = 'octo-ambient-light-background';
   let backgroundContext = null;
-  try { backgroundContext = backgroundCanvas.getContext('2d', { alpha: true, desynchronized: true }); } catch (_) { backgroundContext = null; }
-  const tint = document.createElement('div');
-  tint.className = 'octo-ambient-light-tint';
+  try { backgroundContext = backgroundCanvas.getContext('2d', { alpha: false, desynchronized: true }); } catch (_) { backgroundContext = null; }
   const backgroundShadow = document.createElement('div');
+  backgroundShadow.id = 'octo-ambient-light-background-shadow';
   backgroundShadow.className = 'octo-ambient-light-background-shadow';
-  const glow = document.createElement('div');
-  glow.className = 'octo-ambient-light-glow';
+  backgroundShadow.setAttribute('aria-hidden', 'true');
   layer.appendChild(backgroundFallback);
   layer.appendChild(backgroundCanvas);
-  layer.appendChild(tint);
-  // This shadow belongs to the full-window Ambient background plane; the
-  // player-local shadow below remains on the video underlay for opaque shells.
-  layer.appendChild(backgroundShadow);
-  layer.appendChild(glow);
   const layerHost = document.body || document.documentElement;
   if (layerHost.firstChild) layerHost.insertBefore(layer, layerHost.firstChild);
   else layerHost.appendChild(layer);
+  // A single, video-sized fixed element avoids a second full-viewport
+  // compositing plane. It is pointer-transparent and paints only its shadow.
+  const shadowHost = document.body || document.documentElement;
+  shadowHost.appendChild(backgroundShadow);
+  backgroundShadow.style.setProperty('position', 'fixed', 'important');
+  backgroundShadow.style.setProperty('z-index', '2', 'important');
+  backgroundShadow.style.setProperty('clip-path', 'none', 'important');
+  backgroundShadow.style.setProperty('overflow', 'visible', 'important');
+  backgroundShadow.style.setProperty('pointer-events', 'none', 'important');
+  backgroundShadow.style.setProperty('transform', 'none', 'important');
+  backgroundShadow.style.setProperty('contain', 'none', 'important');
 
   const uiRoot = document.querySelector('#app') || document.querySelector('#root') || document.querySelector('[data-e2e="app"]');
   const uiRootOriginal = uiRoot ? {
@@ -214,7 +295,6 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   const commentBackdropOverrides = new Map();
   let commentsPanelHostStrategy = 'not-selected';
   let commentsAncestorBackdropCount = 0;
-  let videoShadowMode = 'normal-offset';
   let activeCommentPaintHosts = new Set();
   let lastCommentsPanelScanAt = 0;
   let lastValidCommentsPanelAt = 0;
@@ -235,18 +315,16 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   let openSearchElements = [];
   let openSearchRootsDiscoveredAt = 0;
   const shadowPseudoStyleNodes = new Map();
-  const arrowControlPaintOverrides = new Map();
-  const moreControlPaintOverrides = new Map();
-  let lastVideoControlScanAt = 0;
-  let videoControlScanDiagnostics = { scanned: 0, arrows: [], more: [], method: 'semantic-button-attributes+icon-shape' };
   let edgeSearchDiagnostics = { comments: null };
-  const COMMENT_PANEL_GRACE_MS = 4200;
-  const COMMENT_MUTATION_MIN_INTERVAL_MS = 180;
+  const COMMENT_PANEL_GRACE_MS = 650;
+  const COMMENT_MUTATION_MIN_INTERVAL_MS = 140;
+  const COMMENTS_PANEL_SCAN_INTERVAL_MS = 700;
+  const COMMENTS_LIST_SCAN_INTERVAL_MS = 900;
 
   function refreshOpenSearchRoots(force = false) {
     const now = performance.now();
     const staleRoot = openSearchRoots.some((root) => root !== document && (!root.host || !root.host.isConnected));
-    if (!force && !staleRoot && openSearchRootsDiscoveredAt && now - openSearchRootsDiscoveredAt < 8000) return;
+    if (!force && !staleRoot && openSearchRootsDiscoveredAt && now - openSearchRootsDiscoveredAt < 30000) return;
     const roots = [document];
     const seenRoots = new Set(roots);
     const elements = [];
@@ -455,249 +533,12 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     if (!styleHost) return;
     const style = document.createElement('style');
     style.setAttribute('data-octo-ambient-owned', 'comment-pseudo-style');
-    style.textContent = '[data-octo-ambient-comment-stable="1"]{transition:none!important;animation:none!important;}[data-octo-ambient-comment-clear="1"]{background:transparent!important;background-color:transparent!important;background-image:none!important;box-shadow:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;transition-property:transform,opacity,left,right,top,bottom,width,height,max-width,max-height!important;}[data-octo-ambient-comment-clear="1"]::before,[data-octo-ambient-comment-clear="1"]::after{background:transparent!important;background-color:transparent!important;background-image:none!important;border-color:transparent!important;outline:none!important;box-shadow:none!important;filter:none!important;}[data-octo-ambient-comment-backdrop="1"]{background:transparent!important;background-color:transparent!important;background-image:none!important;transition-property:transform,opacity,left,right,top,bottom,width,height,max-width,max-height!important;}[data-octo-ambient-comment-backdrop="1"]::before,[data-octo-ambient-comment-backdrop="1"]::after{background:transparent!important;background-color:transparent!important;background-image:none!important;}[data-octo-ambient-arrow-clear="1"],[data-octo-ambient-more-clear="1"],[data-octo-ambient-arrow-clear="1"] *,[data-octo-ambient-more-clear="1"] *{background:transparent!important;background-color:transparent!important;background-image:none!important;border-color:transparent!important;outline:none!important;box-shadow:none!important;}[data-octo-ambient-arrow-clear="1"]::before,[data-octo-ambient-arrow-clear="1"]::after,[data-octo-ambient-more-clear="1"]::before,[data-octo-ambient-more-clear="1"]::after,[data-octo-ambient-arrow-clear="1"] *::before,[data-octo-ambient-arrow-clear="1"] *::after,[data-octo-ambient-more-clear="1"] *::before,[data-octo-ambient-more-clear="1"] *::after{background:transparent!important;background-color:transparent!important;background-image:none!important;border-color:transparent!important;outline:none!important;box-shadow:none!important;}';
+    style.textContent = '[data-octo-ambient-comment-stable="1"]{transition:none!important;animation:none!important;}[data-octo-ambient-comment-clear="1"]{background:transparent!important;background-color:transparent!important;background-image:none!important;box-shadow:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;transition-property:transform,opacity,left,right,top,bottom,width,height,max-width,max-height!important;}[data-octo-ambient-comment-clear="1"]::before,[data-octo-ambient-comment-clear="1"]::after{background:transparent!important;background-color:transparent!important;background-image:none!important;border-color:transparent!important;outline:none!important;box-shadow:none!important;filter:none!important;}[data-octo-ambient-comment-backdrop="1"]{background:transparent!important;background-color:transparent!important;background-image:none!important;transition-property:transform,opacity,left,right,top,bottom,width,height,max-width,max-height!important;}[data-octo-ambient-comment-backdrop="1"]::before,[data-octo-ambient-comment-backdrop="1"]::after{background:transparent!important;background-color:transparent!important;background-image:none!important;}';
     try { styleHost.appendChild(style); shadowPseudoStyleNodes.set(root, style); } catch (_) {}
   }
   function restoreShadowPseudoStyles() {
     shadowPseudoStyleNodes.forEach((style) => { try { if (style && style.parentNode) style.parentNode.removeChild(style); } catch (_) {} });
     shadowPseudoStyleNodes.clear();
-  }
-
-  function setControlSurfaceTransparent(element, overrides, marker) {
-    if (!element || !element.isConnected || !element.style) return;
-    if (!overrides.has(element)) {
-      overrides.set(element, {
-        __hadMarker: element.hasAttribute(marker),
-        __markerValue: element.getAttribute(marker),
-        background: { value: element.style.getPropertyValue('background'), priority: element.style.getPropertyPriority('background') },
-        'background-color': { value: element.style.getPropertyValue('background-color'), priority: element.style.getPropertyPriority('background-color') },
-        'background-image': { value: element.style.getPropertyValue('background-image'), priority: element.style.getPropertyPriority('background-image') },
-        'box-shadow': { value: element.style.getPropertyValue('box-shadow'), priority: element.style.getPropertyPriority('box-shadow') },
-        'border-color': { value: element.style.getPropertyValue('border-color'), priority: element.style.getPropertyPriority('border-color') },
-        outline: { value: element.style.getPropertyValue('outline'), priority: element.style.getPropertyPriority('outline') },
-        'transition-property': { value: element.style.getPropertyValue('transition-property'), priority: element.style.getPropertyPriority('transition-property') },
-        transition: { value: element.style.getPropertyValue('transition'), priority: element.style.getPropertyPriority('transition') },
-        animation: { value: element.style.getPropertyValue('animation'), priority: element.style.getPropertyPriority('animation') }
-      });
-    }
-    const apply = (property, value) => {
-      if (element.style.getPropertyValue(property).trim() !== value || element.style.getPropertyPriority(property) !== 'important') {
-        element.style.setProperty(property, value, 'important');
-      }
-    };
-    apply('background', 'transparent');
-    apply('background-color', 'transparent');
-    apply('background-image', 'none');
-    apply('box-shadow', 'none');
-    apply('border-color', 'transparent');
-    apply('outline', 'none');
-    const transitionParts = String(getComputedStyle(element).transitionProperty || 'all').split(',').map((part) => part.trim()).filter(Boolean);
-    const paintTransitions = new Set(['background', 'background-color', 'background-image', 'box-shadow', 'border', 'border-color', 'outline', 'filter', 'backdrop-filter']);
-    const safeTransitions = transitionParts.includes('all')
-      ? ['transform', 'opacity', 'left', 'right', 'top', 'bottom', 'width', 'height', 'max-width', 'max-height']
-      : transitionParts.filter((property) => !paintTransitions.has(property));
-    apply('transition-property', safeTransitions.length ? safeTransitions.join(', ') : 'none');
-    element.setAttribute(marker, '1');
-    ensureShadowPseudoClearStyle(element);
-  }
-  function restoreControlSurface(element, overrides, marker) {
-    const saved = overrides.get(element);
-    if (!saved) return;
-    // Restore immediately instead of animating the transparent override back to
-    // TikTok's original square. A long CSS transition otherwise leaves the
-    // control looking transparent for seconds after disabling the setting.
-    element.style.setProperty('transition', 'none', 'important');
-    element.style.setProperty('transition-property', 'none', 'important');
-    try {
-      for (const animation of element.getAnimations()) {
-        const property = animation && animation.transitionProperty;
-        if (['background', 'background-color', 'background-image', 'box-shadow', 'border-color', 'outline'].includes(property)) animation.cancel();
-      }
-    } catch (_) {}
-    void element.offsetWidth;
-    for (const property of ['background', 'background-color', 'background-image', 'box-shadow', 'border-color', 'outline', 'animation']) {
-      const entry = saved[property] || { value: '', priority: '' };
-      if (entry.value) element.style.setProperty(property, entry.value, entry.priority);
-      else element.style.removeProperty(property);
-    }
-    const savedTransition = saved.transition || { value: '', priority: '' };
-    const savedTransitionProperty = saved['transition-property'] || { value: '', priority: '' };
-    // Restore transition settings on the next frame, after the original paint
-    // values have already been restored with transitions disabled.
-    window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
-      if (!element || !element.isConnected || !element.style) return;
-      if (savedTransition.value) element.style.setProperty('transition', savedTransition.value, savedTransition.priority);
-      else element.style.removeProperty('transition');
-      if (savedTransitionProperty.value) element.style.setProperty('transition-property', savedTransitionProperty.value, savedTransitionProperty.priority);
-      else element.style.removeProperty('transition-property');
-    }));
-    if (!saved.__hadMarker) element.removeAttribute(marker);
-    else if (saved.__markerValue !== null) element.setAttribute(marker, saved.__markerValue);
-    overrides.delete(element);
-  }
-  function restoreUnusedControlOverrides(overrides, keep, marker) {
-    overrides.forEach((_saved, element) => {
-      if (!keep || !keep.has(element) || !element.isConnected) restoreControlSurface(element, overrides, marker);
-    });
-  }
-  function videoControlSignature(element) {
-    const attrs = ['aria-label', 'title', 'data-e2e', 'data-testid', 'name', 'id'];
-    const parts = [];
-    for (const attr of attrs) {
-      const value = element.getAttribute && element.getAttribute(attr);
-      if (value) parts.push(value);
-    }
-    parts.push(classString(element));
-    try {
-      for (const icon of Array.from(element.querySelectorAll('svg,[data-icon],[class*="Icon"],img')).slice(0, 3)) {
-        for (const attr of ['aria-label', 'data-e2e', 'data-testid', 'name', 'class']) {
-          const value = icon.getAttribute && icon.getAttribute(attr);
-          if (value) parts.push(value);
-        }
-      }
-    } catch (_) {}
-    return parts.join(' ').toLowerCase();
-  }
-  function controlSurfaceLooksPainted(element) {
-    if (!element || !element.isConnected) return false;
-    const style = getComputedStyle(element);
-    const color = parseComputedRgb(style.backgroundColor);
-    const pseudoPaint = ['::before', '::after'].some((pseudo) => {
-      const ps = getComputedStyle(element, pseudo);
-      const pc = parseComputedRgb(ps.backgroundColor);
-      return ps.display !== 'none' && ps.visibility !== 'hidden' && ps.content !== 'none' && ps.content !== 'normal' &&
-        Boolean((pc && pc.a >= 0.035) || ps.backgroundImage !== 'none' || ps.boxShadow !== 'none');
-    });
-    return Boolean((color && color.a >= 0.035) || style.backgroundImage !== 'none' ||
-      style.boxShadow !== 'none' || style.borderTopStyle !== 'none' || style.borderRightStyle !== 'none' ||
-      style.borderBottomStyle !== 'none' || style.borderLeftStyle !== 'none' || pseudoPaint);
-  }
-  function markControlAndSmallPaintAncestors(button, keep, overrides, marker) {
-    const targets = new Set([button]);
-    const buttonRect = elementRect(button);
-    // Nested wrappers can own the visible square even when the button itself is transparent.
-    try {
-      for (const child of Array.from(button.querySelectorAll('*')).slice(0, 40)) {
-        const r = elementRect(child);
-        if (r.width < 5 || r.height < 5 || r.width > buttonRect.width + 2 || r.height > buttonRect.height + 2) continue;
-        if (controlSurfaceLooksPainted(child)) targets.add(child);
-      }
-    } catch (_) {}
-    // Include compact surrounding surfaces, but stop before a toolbar or large layout wrapper.
-    let parent = button.parentElement;
-    for (let depth = 0; parent && depth < 4; depth += 1, parent = parent.parentElement) {
-      const r = elementRect(parent);
-      if (r.width < 12 || r.height < 12 || r.width > 144 || r.height > 144 || r.width * r.height > 20736) break;
-      if (controlSurfaceLooksPainted(parent)) targets.add(parent);
-    }
-    targets.forEach((element) => {
-      setControlSurfaceTransparent(element, overrides, marker);
-      keep.add(element);
-    });
-    return targets.size;
-  }
-  function controlSurfaceAudit(button, marker) {
-    const nodes = [button];
-    let parent = button && button.parentElement;
-    for (let depth = 0; parent && depth < 3; depth += 1, parent = parent.parentElement) {
-      const r = elementRect(parent);
-      if (r.width > 160 || r.height > 160) break;
-      nodes.push(parent);
-    }
-    try {
-      for (const child of Array.from(button.querySelectorAll('*')).slice(0, 6)) nodes.push(child);
-    } catch (_) {}
-    return nodes.slice(0, 8).map((element) => {
-      const style = getComputedStyle(element);
-      const before = getComputedStyle(element, '::before');
-      const after = getComputedStyle(element, '::after');
-      const r = elementRect(element);
-      return { tag: element.tagName.toLowerCase(), className: classString(element).slice(0, 110),
-        rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
-        background: style.backgroundColor, backgroundImage: style.backgroundImage !== 'none',
-        boxShadow: style.boxShadow !== 'none', border: style.border, transitionProperty: style.transitionProperty, marker: element.getAttribute(marker),
-        before: { background: before.backgroundColor, backgroundImage: before.backgroundImage !== 'none', boxShadow: before.boxShadow !== 'none', content: before.content },
-        after: { background: after.backgroundColor, backgroundImage: after.backgroundImage !== 'none', boxShadow: after.boxShadow !== 'none', content: after.content } };
-    });
-  }
-  function scanAndStyleVideoControls() {
-    lastVideoControlScanAt = performance.now();
-    const hideArrows = Boolean(config.hide_video_arrow_backgrounds_v2);
-    const hideMore = Boolean(config.hide_more_icon_background_v2);
-    const keepArrows = new Set();
-    const keepMore = new Set();
-    const arrowReport = [];
-    const moreReport = [];
-    let scanned = 0;
-    const videoRect = currentVideo && currentVideo.isConnected ? videoSourceRect(currentVideo) : null;
-    const videoHostRect = currentVideo && currentVideo.isConnected ? ((videoPlayerHost(currentVideo) || {}).rect || null) : null;
-    if (hideArrows || hideMore) {
-      const controls = queryAllOpenRoots('button,[role="button"],[tabindex],[class*="Arrow"],[class*="arrow"],[aria-label],[style*="cursor: pointer"],[style*="cursor:pointer"]', 4200);
-      const arrowPattern = /(\bnext\b|\bprev(?:ious)?\b|\bup\b|\bdown\b|arrow|chevron|video.?switch|switch.?video|next.?video|prev.?video|перелист|следующ|предыдущ|вверх|вниз)/i;
-      const morePattern = /(\bmore\b|styledmore|more.?button|more.?icon|more.?option|ellipsis|overflow|options?|additional|three.?dots|dots.?more|троеточ|ещ[её]|дополнител|другие.?действия)/i;
-      const geometryArrow = (element, r) => {
-        const regions = [videoRect, videoHostRect].filter((region) => region && region.width >= 120 && region.height >= 120);
-        if (!regions.length) return false;
-        const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-        const interactive = element.tagName.toLowerCase() === 'button' || element.getAttribute('role') === 'button' ||
-          Number(element.tabIndex) >= 0 || getComputedStyle(element).cursor === 'pointer';
-        let hasIcon = false;
-        try { hasIcon = Boolean(element.querySelector('svg,img,[data-icon],[class*="Icon"],[class*="icon"]')); } catch (_) {}
-        if (!interactive || !hasIcon) return false;
-        // Feed navigation is rendered as a compact square 48px button. The
-        // 35x42 action-rail icons (like/comment/favorite/share) are not arrows.
-        if (r.width < 38 || r.height < 38 || r.width > 68 || r.height > 68 || Math.abs(r.width - r.height) > 14) return false;
-        return regions.some((region) => {
-          const centerX = (region.left + region.right) / 2, centerY = (region.top + region.bottom) / 2;
-          const nearVerticalCenter = Math.abs(cy - centerY) <= region.height * 0.38;
-          const onSide = Math.abs(cx - centerX) >= region.width * 0.27;
-          const nearRegion = cx >= region.left - 100 && cx <= region.right + 100 &&
-            cy >= region.top + region.height * 0.12 && cy <= region.bottom - region.height * 0.12;
-          const edgeBand = Math.max(150, region.width * 0.30);
-          const nearSideEdge = Math.min(Math.abs(cx - region.left), Math.abs(cx - region.right)) <= edgeBand;
-          return nearVerticalCenter && onSide && nearRegion && nearSideEdge;
-        });
-      };
-      for (const element of controls) {
-        if (!element || !element.isConnected || element === layer || element.closest && element.closest('#octo-ambient-light-layer')) continue;
-        scanned += 1;
-        const tag = element.tagName ? element.tagName.toLowerCase() : '';
-        const role = element.getAttribute('role');
-        const interactive = tag === 'button' || role === 'button' || Number(element.tabIndex) >= 0 || getComputedStyle(element).cursor === 'pointer';
-        if (!interactive) continue;
-        const r = elementRect(element);
-        if (r.width < 20 || r.height < 20 || r.width > 100 || r.height > 100) continue;
-        const style = getComputedStyle(element);
-        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) < 0.05) continue;
-        let hasIcon = false;
-        try { hasIcon = Boolean(element.querySelector('svg,img,[data-icon],[class*="Icon"],[class*="icon"]')); } catch (_) {}
-        if (!hasIcon) continue;
-        const signature = videoControlSignature(element);
-        const semanticArrow = arrowPattern.test(signature);
-        const geometricArrow = !semanticArrow && geometryArrow(element, r);
-        if (hideArrows && (semanticArrow || geometricArrow)) {
-          const paintTargets = markControlAndSmallPaintAncestors(element, keepArrows, arrowControlPaintOverrides, 'data-octo-ambient-arrow-clear');
-          if (arrowReport.length < 24) arrowReport.push({ tag, className: classString(element).slice(0, 140), signature: signature.slice(0, 180), detection: semanticArrow ? 'semantic' : 'video-edge-geometry', paintTargets, paintAudit: controlSurfaceAudit(element, 'data-octo-ambient-arrow-clear'), rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } });
-        }
-        if (hideMore && morePattern.test(signature)) {
-          const paintTargets = markControlAndSmallPaintAncestors(element, keepMore, moreControlPaintOverrides, 'data-octo-ambient-more-clear');
-          if (moreReport.length < 24) moreReport.push({ tag, className: classString(element).slice(0, 140), signature: signature.slice(0, 180), detection: 'semantic', paintTargets, paintAudit: controlSurfaceAudit(element, 'data-octo-ambient-more-clear'), rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } });
-        }
-      }
-    }
-    // Keep previously identified connected control layers through temporary rerenders.
-    if (hideArrows) arrowControlPaintOverrides.forEach((_saved, element) => { if (element && element.isConnected) keepArrows.add(element); });
-    if (hideMore) moreControlPaintOverrides.forEach((_saved, element) => { if (element && element.isConnected) keepMore.add(element); });
-    restoreUnusedControlOverrides(arrowControlPaintOverrides, hideArrows ? keepArrows : new Set(), 'data-octo-ambient-arrow-clear');
-    restoreUnusedControlOverrides(moreControlPaintOverrides, hideMore ? keepMore : new Set(), 'data-octo-ambient-more-clear');
-    videoControlScanDiagnostics = {
-      scanned, arrowsEnabled: hideArrows, moreEnabled: hideMore,
-      arrowTargetCount: keepArrows.size, moreTargetCount: keepMore.size,
-      arrows: arrowReport, more: moreReport,
-      activeVideoRect: videoRect ? { x: Math.round(videoRect.left), y: Math.round(videoRect.top), width: Math.round(videoRect.width), height: Math.round(videoRect.height) } : null,
-      videoHostRect: videoHostRect ? { x: Math.round(videoHostRect.left), y: Math.round(videoHostRect.top), width: Math.round(videoHostRect.width), height: Math.round(videoHostRect.height) } : null,
-      method: 'semantic-button-attributes+video-and-player-host-edge-geometry+nested-paint-surfaces'
-    };
   }
 
   function elementRect(element) {
@@ -755,6 +596,40 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
     return { r: parts[0], g: parts[1], b: parts[2], a: alpha };
   }
+  // One opaque base is shared by the fullscreen background and every DOM cover.
+  // This prevents different parent backgrounds from tinting otherwise identical
+  // semi-transparent Canvas copies in different ways.
+  function sharedBaseRgb() {
+    const candidates = [
+      document.querySelector('[class*="BaseBodyContainer"]'),
+      document.querySelector('[class*="DivShareLayoutBase"]'),
+      document.querySelector('#main-content-explore_page'),
+      document.body,
+      document.documentElement,
+      uiRoot
+    ];
+    for (const element of candidates) {
+      if (!element) continue;
+      const color = parseComputedRgb(getComputedStyle(element).backgroundColor);
+      if (color && color.a >= 0.98) return { r: color.r, g: color.g, b: color.b };
+    }
+    // Matches the opaque base measured on the supplied TikTok page if every
+    // outer layout surface is transparent.
+    return { r: 14, g: 21, b: 10 };
+  }
+  function rgbCss(color) {
+    return 'rgb(' + Math.round(color.r) + ', ' + Math.round(color.g) + ', ' + Math.round(color.b) + ')';
+  }
+  function fallbackCompositeColor() {
+    const base = sharedBaseRgb();
+    const source = lastColor || fallbackColor();
+    const amount = effectiveAmbientOpacity();
+    return {
+      r: Math.round(base.r + (source.r - base.r) * amount),
+      g: Math.round(base.g + (source.g - base.g) * amount),
+      b: Math.round(base.b + (source.b - base.b) * amount)
+    };
+  }
   function classString(element) {
     return typeof element.className === 'string' ? element.className : '';
   }
@@ -801,8 +676,6 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     fallback.className = 'octo-ambient-light-cover-fallback';
     const canvas = document.createElement('canvas');
     canvas.className = 'octo-ambient-light-cover-canvas';
-    const videoShadow = kind === 'player-container' ? document.createElement('div') : null;
-    if (videoShadow) videoShadow.className = 'octo-ambient-light-video-shadow';
     let context = null;
     try { context = canvas.getContext('2d', { alpha: true, desynchronized: true }); } catch (_) { context = null; }
     surface.style.opacity = '0';
@@ -810,11 +683,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     canvas.style.opacity = '0';
     surface.appendChild(fallback);
     surface.appendChild(canvas);
-    if (videoShadow) surface.appendChild(videoShadow);
     // Placing it first allows normal player content (video, controls, captions) to paint above it.
     host.insertBefore(surface, host.firstChild);
 
-    const entry = { host, surface, fallback, canvas, videoShadow, context, kind, depth, original, childStyles: new Map(), lastWidth: 0, lastHeight: 0, lastDrawAt: 0, lastSourceFrame: -1, lastRectKey: '', lastClipRect: null, frames: 0, attempts: 0, hasDrawn: false, error: '' };
+    const entry = { host, surface, fallback, canvas, context, kind, depth, original, childStyles: new Map(), lastWidth: 0, lastHeight: 0, lastDrawAt: 0, lastSourceFrame: -1, lastRectKey: '', lastClipRect: null, frames: 0, attempts: 0, hasDrawn: false, error: '' };
     coverEntries.set(host, entry);
     syncCoverContentStack(entry);
     const r = elementRect(host);
@@ -848,8 +720,6 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   }
   function restoreCoverHosts() {
     restoreUnusedCommentPaintOverrides(new Set());
-    restoreUnusedControlOverrides(arrowControlPaintOverrides, new Set(), 'data-octo-ambient-arrow-clear');
-    restoreUnusedControlOverrides(moreControlPaintOverrides, new Set(), 'data-octo-ambient-more-clear');
     coverEntries.forEach((entry) => restoreCoverEntry(entry));
     coverEntries.clear();
     coverReport.clear();
@@ -1082,7 +952,6 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       return node.id === layer.id || node.classList.contains('octo-ambient-light-cover-surface') ||
         node.classList.contains('octo-ambient-light-cover-canvas') ||
         node.classList.contains('octo-ambient-light-cover-fallback') ||
-        node.classList.contains('octo-ambient-light-video-shadow') ||
         Boolean(node.closest('#' + layer.id + ', .octo-ambient-light-cover-surface'));
     } catch (_) { return false; }
   }
@@ -1102,6 +971,13 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     };
     const relevant = records.some((record) => {
       if (isOwnAmbientMutationNode(record.target)) return false;
+      if (record.type === 'attributes') {
+        const target = record.target;
+        const signature = ((target && target.id) || '') + ' ' + classString(target) + ' ' +
+          ((target && target.getAttribute && target.getAttribute('data-e2e')) || '') + ' ' +
+          ((target && target.getAttribute && target.getAttribute('role')) || '');
+        return Boolean(target && target.isConnected && /comment|aside|dialog|drawer|panel/i.test(signature));
+      }
       const changed = [...Array.from(record.addedNodes || []), ...Array.from(record.removedNodes || [])];
       const external = changed.filter((node) => !isOwnAmbientMutationNode(node));
       if (external.some(hasOpenShadowRoot)) commentShadowRootsDirty = true;
@@ -1112,11 +988,11 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     const wait = Math.max(40, COMMENT_MUTATION_MIN_INTERVAL_MS - (now - lastCommentMutationRescanAt));
     commentMutationRaf = window.setTimeout(() => {
       commentMutationRaf = 0;
-      if (stopped || !config.comments_enabled || !lastCommentsPanelRoot || !lastCommentsPanelRoot.isConnected) return;
+      if (stopped || !config.comments_enabled) return;
       commentMutationRescanCount += 1;
       lastCommentMutationRescanAt = performance.now();
       scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
-      scanAndCoverCommentItems();
+      if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
     }, wait);
   }
   function refreshCommentsMutationObserver(panelCandidates) {
@@ -1148,7 +1024,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       const scopedRoots = commentScopedRootsCache.get(root) || [root];
       for (const observedRoot of scopedRoots) {
         if (!observedRoot || commentObservedRoots.has(observedRoot)) continue;
-        commentMutationObserver.observe(observedRoot, { childList: true, subtree: true });
+        commentMutationObserver.observe(observedRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-hidden', 'hidden'] });
         commentObservedRoots.add(observedRoot);
       }
       commentShadowRootsDirty = false;
@@ -1157,13 +1033,25 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
   }
 
-  function findCommentBackdropAncestor(panel) {
+  function findCommentBackdropAncestor(panel, video) {
+    if (!panel || !panel.isConnected) return null;
+    const panelRect = elementRect(panel);
+    const videoRect = video && video.isConnected ? visibleClipRect(video) : null;
     let cursor = panel;
     let found = null;
     while (cursor && cursor !== document && cursor !== document.documentElement) {
       if (cursor.nodeType === 1 && String(cursor.getAttribute('role') || '').toLowerCase() === 'dialog') {
-        const r = elementRect(cursor), p = elementRect(panel);
-        if (r.width >= p.width && r.height >= p.height && r.left <= p.left + 2 && r.right >= p.right - 2) found = cursor;
+        const rect = elementRect(cursor);
+        const containsVideo = video && video.isConnected && isWithinAcrossOpenRoots(cursor, video);
+        const overlapsVideo = videoRect && rectsOverlap(rect, videoRect);
+        const tightlyWrapsPanel = rect.width >= panelRect.width && rect.height >= panelRect.height &&
+          rect.width <= panelRect.width * 1.35 && rect.height <= panelRect.height * 1.35 &&
+          rect.left >= panelRect.left - 40 && rect.right <= panelRect.right + 40 &&
+          rect.top >= panelRect.top - 40 && rect.bottom <= panelRect.bottom + 40;
+        // A detail-view dialog can contain both the player and comments. Clearing
+        // that parent makes the video column transparent and exposes an unwanted
+        // backing layer. Only a small dialog dedicated to the comments pane is safe.
+        if (!containsVideo && !overlapsVideo && tightlyWrapsPanel) found = cursor;
       }
       cursor = parentAcrossOpenRoot(cursor);
     }
@@ -1248,6 +1136,46 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         if (item && item.kind === 'comments-panel' && item.className === classString(host).slice(0, 160)) coverReport.delete(key);
       });
     });
+  }
+
+  function scheduleCommentsRefresh(delay) {
+    if (stopped || !config.comments_enabled) return;
+    if (commentsRefreshTimeout) window.clearTimeout(commentsRefreshTimeout);
+    commentsRefreshTimeout = window.setTimeout(() => {
+      commentsRefreshTimeout = 0;
+      if (stopped || !config.comments_enabled) return;
+      commentScopedRootsCache = new WeakMap();
+      commentScopedElementsScanned = 0;
+      lastCommentsPanelScanAt = 0;
+      scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
+      if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
+      lastCoverLayoutDrawAt = 0;
+      if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
+    }, Math.max(35, Number(delay) || 90));
+  }
+  function isCommentRelatedInteraction(target) {
+    let node = target;
+    for (let depth = 0; node && depth < 7; depth += 1, node = parentAcrossOpenRoot(node)) {
+      const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
+        (node.getAttribute && (node.getAttribute('data-e2e') || '')) + ' ' +
+        (node.getAttribute && (node.getAttribute('aria-label') || '')) + ' ' +
+        (node.getAttribute && (node.getAttribute('title') || ''))).toLowerCase();
+      if (/(comment|коммент|ответить|reply|discussion)/i.test(signature)) return true;
+    }
+    return false;
+  }
+  function handleCommentsInteraction(event) {
+    if (isCommentRelatedInteraction(event && event.target)) {
+      scheduleCommentsRefresh(70);
+      window.setTimeout(() => scheduleCommentsRefresh(80), 210);
+      window.setTimeout(() => scheduleCommentsRefresh(90), 480);
+    }
+  }
+  function handleCommentsTransition(event) {
+    if (!event || !event.target || isCommentRelatedInteraction(event.target) ||
+        (lastCommentsPanelRoot && (event.target === lastCommentsPanelRoot || lastCommentsPanelRoot.contains(event.target)))) {
+      scheduleCommentsRefresh(55);
+    }
   }
 
   function scanAndCoverCommentsPanel(video) {
@@ -1373,7 +1301,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       qualified[0];
     if (primaryPanel && primaryPanel.element && primaryPanel.element.isConnected) {
       lastCommentsPanelRoot = primaryPanel.element;
-      const backdropAncestor = findCommentBackdropAncestor(primaryPanel.element);
+      const backdropAncestor = findCommentBackdropAncestor(primaryPanel.element, video);
       restoreCommentBackdropOverrides(backdropAncestor ? new Set([backdropAncestor]) : new Set());
       if (backdropAncestor) { setCommentBackdropTransparent(backdropAncestor); commentsAncestorBackdropCount = 1; }
       commentsPanelHostStrategy = primaryPanel.element === stableInputPanel ? 'stable-nonscroll-input-ancestor' :
@@ -1678,22 +1606,49 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
     return fallback;
   }
+  function detailVideoPlayerHost(video) {
+    if (!video || !video.isConnected) return null;
+    let fallback = null;
+    let parent = video.parentElement;
+    for (let depth = 0; parent && depth < 14; depth += 1, parent = parent.parentElement) {
+      if (parent === uiRoot || parent === document.body || parent === document.documentElement) break;
+      const rect = elementRect(parent);
+      if (rect.width < 160 || rect.height < 160) continue;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.001) continue;
+      const name = ((parent.id || '') + ' ' + classString(parent) + ' ' + (parent.getAttribute('data-e2e') || '')).toLowerCase();
+      const namedMainPlayer = /(divplayercolumn|divvideoplayercontainer|divbasicplayerwrapper|browse-video|browsevideo|xgplayer-container|tiktok-web-player)/i.test(name);
+      if (namedMainPlayer) return { element: parent, rect, depth };
+      if (!fallback || depth < fallback.depth) fallback = { element: parent, rect, depth };
+    }
+    return fallback;
+  }
   function videoSourceRect(video) {
     if (!video || !video.isConnected) return null;
     const own = elementRect(video);
-    if (own.width >= 80 && own.height >= 80 && rectVisibleArea(own) >= 8000) return own;
-    const host = videoPlayerHost(video);
+    // Keep full DOM geometry even when the main player is outside the viewport.
+    // Clipping is handled by the drawing stage, not by player discovery.
+    if (own.width >= 80 && own.height >= 80) return own;
+    const host = isVideoDetailRouteForCurrentPage() ? (detailVideoPlayerHost(video) || videoPlayerHost(video)) : videoPlayerHost(video);
     return host ? host.rect : null;
   }
   function getPaintedVideoRect(video) {
     if (!video || !video.isConnected) return null;
+    if (paintedRectCache && paintedRectCache.video === video && paintedRectCache.stamp === frameStamp) return paintedRectCache.rect;
+    const rect = computePaintedVideoRect(video);
+    paintedRectCache = { video: video, stamp: frameStamp, rect: rect };
+    return rect;
+  }
+  function computePaintedVideoRect(video) {
     const own = elementRect(video);
-    const validOwn = own.width >= 80 && own.height >= 80 && rectVisibleArea(own) >= 8000;
-    const base = validOwn ? own : (videoPlayerHost(video) || {}).rect;
+    const validOwn = own.width >= 80 && own.height >= 80;
+    let base = own;
+    if (!validOwn) {
+      const host = isVideoDetailRouteForCurrentPage() ? (detailVideoPlayerHost(video) || videoPlayerHost(video)) : videoPlayerHost(video);
+      base = host ? host.rect : null;
+    }
     if (!base || base.width < 80 || base.height < 80) return null;
-    const style = getComputedStyle(video);
-    const fit = style.objectFit || 'fill';
-    if (validOwn && fit !== 'contain' && fit !== 'scale-down') return base;
+    const fit = getComputedStyle(video).objectFit || 'fill';
     if (fit !== 'contain' && fit !== 'scale-down') return base;
     const width = Number(video.videoWidth) || base.width;
     const height = Number(video.videoHeight) || base.height;
@@ -1711,7 +1666,108 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       height: paintedHeight
     };
   }
+  function isVideoDetailRouteForCurrentPage() {
+    const path = window.location.pathname;
+    if (!detailRouteCache || detailRouteCache.path !== path) {
+      detailRouteCache = { path: path, value: /^\/@[^/]+\/(?:video|photo)\//i.test(path) };
+    }
+    return detailRouteCache.value;
+  }
+  function isVideoElementRenderable(video) {
+    if (!video || !video.isConnected) return false;
+    const style = getComputedStyle(video);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01) return false;
+    const rect = elementRect(video);
+    return rect.width >= 40 && rect.height >= 40;
+  }
+  function detailVideoCandidateInfo(video) {
+    if (!video || !video.isConnected) return null;
+    const ownRect = elementRect(video);
+    const hostInfo = detailVideoPlayerHost(video) || videoPlayerHost(video);
+    const rect = ownRect.width >= 80 && ownRect.height >= 80 ? ownRect : (hostInfo && hostInfo.rect);
+    if (!rect || rect.width < 80 || rect.height < 80) return null;
+
+    const routeMatch = window.location.pathname.match(/\/(?:video|photo)\/(\d+)/i);
+    const routeId = routeMatch ? routeMatch[1] : '';
+    let score = Math.min(260000, rect.width * rect.height * 0.32);
+    let mainPlayerHint = false;
+    let playerEngineHint = false;
+    let excludedPreview = false;
+    let routeIdMatch = false;
+    let depth = 0;
+    for (let node = video; node && depth < 16; node = node.parentElement, depth += 1) {
+      const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
+        (node.getAttribute('data-e2e') || '') + ' ' +
+        (node.getAttribute('data-video-id') || '') + ' ' +
+        (node.getAttribute('data-item-id') || '')).toLowerCase();
+      // Only a nearby player-column/player-wrapper is a strong detail-page hint.
+      // Generic xgplayer wrappers also exist on recommendation previews.
+      if (depth <= 8 && /(divplayercolumn|divvideoplayercontainer|divbasicplayerwrapper|browse-video|browsevideo|tiktok-web-player)/i.test(signature)) {
+        mainPlayerHint = true;
+        score += Math.max(180000, 520000 - depth * 18000);
+      }
+      if (depth <= 7 && /xgplayer/i.test(signature)) {
+        playerEngineHint = true;
+        score += 25000;
+      }
+      if (/(divvideoexplorecard|videoexplorecard|divrecommend|recommendation|relatedvideo|feed-video|videofeed|divfeed|livecard)/i.test(signature)) {
+        excludedPreview = true;
+      }
+      if (routeId && [node.getAttribute('data-video-id'), node.getAttribute('data-item-id')]
+        .some((value) => value && String(value).includes(routeId))) routeIdMatch = true;
+      const linkedPost = node.getAttribute('href');
+      if (routeId && linkedPost && new RegExp('(?:video|photo)/' + routeId + '(?:[/?#]|$)', 'i').test(linkedPost)) routeIdMatch = true;
+    }
+    if (routeIdMatch) score += 1400000;
+    const centerX = window.innerWidth / 2, centerY = window.innerHeight / 2;
+    const centerDx = rect.left + rect.width / 2 - centerX;
+    const centerDy = rect.top + rect.height / 2 - centerY;
+    score -= Math.sqrt(centerDx * centerDx + centerDy * centerDy) * 950;
+    if (video.readyState >= 3) score += 30000;
+    else if (video.readyState >= 1) score += 12000;
+    if (!video.paused) score += 9000;
+    if (ownRect.width >= 80 && ownRect.height >= 80) score += 18000;
+    if (excludedPreview && !mainPlayerHint) score -= 1400000;
+    if (routeId && !routeIdMatch) score -= 160000;
+    return { video, score, mainPlayerHint, playerEngineHint, excludedPreview, routeIdMatch, rect };
+  }
+  function pickDetailVideo() {
+    const list = document.querySelectorAll('video');
+    let best = null;
+    for (let i = 0; i < list.length; i += 1) {
+      const video = list[i];
+      if (!video || !video.isConnected) continue;
+      const style = getComputedStyle(video);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01) continue;
+      const info = detailVideoCandidateInfo(video);
+      if (!info || info.excludedPreview && !info.mainPlayerHint) continue;
+      if (!best || info.score > best.score) best = info;
+    }
+    // On detail routes choose by the full player-shell geometry, not viewport
+    // visibility: the primary player may be scrolled out of view.
+    if (best && (best.mainPlayerHint || best.routeIdMatch || best.rect.width * best.rect.height >= 90000)) return best;
+    return null;
+  }
   function activeVideo() {
+    if (isPhotoDetailRoute()) {
+      videoCandidateCount = 0;
+      cachedDetailVideo = null;
+      return null;
+    }
+    const isVideoDetailRoute = isVideoDetailRouteForCurrentPage();
+    if (isVideoDetailRoute) {
+      // TikTok can recycle the same player node while changing the post. Re-score
+      // the live DOM instead of trusting a cached element from the previous post.
+      const best = pickDetailVideo();
+      cachedDetailVideo = best ? best.video : null;
+      if (best) {
+        videoCandidateCount = 1;
+        return best.video;
+      }
+      videoCandidateCount = 0;
+      return null;
+    }
+
     let best = null, bestScore = -Infinity;
     videoCandidateCount = 0;
     const centerX = window.innerWidth / 2, centerY = window.innerHeight / 2;
@@ -1729,8 +1785,6 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       }
       if (hiddenByAncestor) continue;
 
-      // TikTok can temporarily set the playing <video> box to 0x0 while its player shell
-      // remains visible and continues presenting frames. Score the shell in that case.
       const ownRect = elementRect(video);
       const rect = ownRect.width >= 80 && ownRect.height >= 80 && rectVisibleArea(ownRect) >= 8000
         ? ownRect : ((videoPlayerHost(video) || {}).rect || null);
@@ -1740,23 +1794,42 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       if (visibleSize.width < 80 || visibleSize.height < 80 || visibleArea < 12000) continue;
 
       const dx = rect.left + rect.width / 2 - centerX, dy = rect.top + rect.height / 2 - centerY;
-      const centerPenalty = Math.sqrt(dx * dx + dy * dy) * 520;
-      const playingBonus = video.paused ? 0 : 900000;
-      const retainedPausedBonus = video === currentVideo && video.paused ? 1000000 : 0;
-      const readyBonus = video.readyState >= 3 ? 120000 : 0;
-      const sizeBonus = Math.min(90000, (video.videoWidth * video.videoHeight) / 16);
-      const ownRectBonus = ownRect.width >= 80 && ownRect.height >= 80 ? 45000 : 0;
+      const centerPenalty = Math.sqrt(dx * dx + dy * dy) * 1100;
+      const playingBonus = video.paused ? 0 : 260000;
+      const readyBonus = video.readyState >= 3 ? 65000 : (video.readyState >= 2 ? 20000 : 0);
+      const sizeBonus = Math.min(60000, (video.videoWidth * video.videoHeight) / 24);
+      const ownRectBonus = ownRect.width >= 80 && ownRect.height >= 80 ? 25000 : 0;
       videoCandidateCount += 1;
-      const score = visibleArea + playingBonus + retainedPausedBonus + readyBonus + sizeBonus + ownRectBonus - centerPenalty;
+      const score = visibleArea + playingBonus + readyBonus + sizeBonus + ownRectBonus - centerPenalty;
       if (score > bestScore) { bestScore = score; best = video; }
     }
     return best;
   }
-    function identityFor(video) {
+    const videoElementIds = new WeakMap();
+  let nextVideoElementId = 1;
+  function videoElementKey(video) {
     if (!video) return '';
-    return [video.currentSrc || '', video.getAttribute('src') || '', video.videoWidth || 0, video.videoHeight || 0].join('|');
+    let key = videoElementIds.get(video);
+    if (!key) { key = 'video-' + nextVideoElementId++; videoElementIds.set(video, key); }
+    return key;
   }
-  function fallbackColor() { return enhanceColor(hexToRgb(config.fixed_color)); }
+  function identityFor(video) {
+    if (!video) return '';
+    const mediaIds = [];
+    let node = video;
+    for (let depth = 0; node && depth < 14; depth += 1, node = node.parentElement) {
+      const videoId = node.getAttribute && (node.getAttribute('data-video-id') || node.getAttribute('data-item-id'));
+      if (videoId) mediaIds.push(String(videoId));
+      const href = node.getAttribute && node.getAttribute('href');
+      if (href && /\/(?:video|photo)\/\d+/i.test(href)) mediaIds.push(href);
+    }
+    return [videoElementKey(video), window.location.pathname, mediaIds.join(','),
+      video.currentSrc || '', video.getAttribute('src') || '', video.getAttribute('poster') || '',
+      video.videoWidth || 0, video.videoHeight || 0].join('|');
+  }
+  // When video-frame readback is blocked, do not invent a coloured (purple) glow.
+  // Use a restrained neutral fallback; the only explicit player shadow is black.
+  function fallbackColor() { return enhanceColor({ r: 34, g: 34, b: 34 }); }
   function sampleVideo(video, identity) {
     if (!sampleContext || !video || video.readyState < 2 || !video.videoWidth || !video.videoHeight || blockedIdentity === identity) return null;
     try {
@@ -1787,6 +1860,178 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       return null;
     }
   }
+  function isPhotoDetailRoute() {
+    return /^\/@[^/]+\/photo\//i.test(window.location.pathname);
+  }
+  function imageSourceFor(element) {
+    if (!element) return '';
+    return String(element.currentSrc || element.src || element.getAttribute('src') || '').trim();
+  }
+  function imageSignature(element) {
+    const parts = [];
+    let node = element;
+    for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
+      parts.push((node.id || '') + ' ' + classString(node) + ' ' + (node.getAttribute('data-e2e') || '') + ' ' + (node.getAttribute('aria-label') || ''));
+    }
+    return parts.join(' ').toLowerCase();
+  }
+  function pickAmbientImages() {
+    const detailPhoto = isPhotoDetailRoute();
+    const route = window.location.pathname.toLowerCase();
+    const recommendationHeading = Array.from(document.querySelectorAll('h1, h2, h3')).some((heading) => /рекомендац|for you/i.test(heading.textContent || ''));
+    const isRecommendationSurface = route === '/' || /(?:foryou|explore|discover|recommend|following|friends|watch)/i.test(route) ||
+      recommendationHeading || Boolean(document.querySelector('[data-e2e*="recommend"], [class*="DivRecommend"], [class*="DivExplore"]'));
+    const list = document.querySelectorAll('img');
+    const candidates = [];
+    const centerX = window.innerWidth / 2;
+    const centerY = window.innerHeight / 2;
+    for (let i = 0; i < list.length; i += 1) {
+      const image = list[i];
+      if (!image || !image.isConnected) continue;
+      const src = imageSourceFor(image);
+      if (!src || src.startsWith('data:') || src.startsWith('blob:')) continue;
+      const style = getComputedStyle(image);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) < 0.04) continue;
+      const rect = elementRect(image);
+      const visible = rectVisibleSize(rect);
+      const area = visible.width * visible.height;
+      if (rect.width < 112 || rect.height < 112 || visible.width < 92 || visible.height < 92 || area < 18000) continue;
+      if ((image.naturalWidth && image.naturalWidth < 120) || (image.naturalHeight && image.naturalHeight < 120)) continue;
+      const signature = imageSignature(image);
+      if (/(avatar|profilepicture|user-avatar|comment|emoji|sticker|reaction|musiccover|music-cover|gift|chat|inbox|message|badge|icon)/i.test(signature)) continue;
+      const photoHint = /(photomode|photo|imagepost|image-post|carousel|recommend|related|explore|feed|browse|post-card|postitem|videoexplorecard)/i.test(signature) || /photomode-image/i.test(src);
+      if (!detailPhoto && !photoHint && (!isRecommendationSurface || area < 52000)) continue;
+      const dx = rect.left + rect.width / 2 - centerX;
+      const dy = rect.top + rect.height / 2 - centerY;
+      const centerPenalty = Math.sqrt(dx * dx + dy * dy) * (detailPhoto ? 90 : 65);
+      const photoSourceBonus = /photomode-image/i.test(src) ? 250000 : 0;
+      const hintBonus = photoHint ? 80000 : 0;
+      const score = area + hintBonus + photoSourceBonus - centerPenalty;
+      candidates.push({ image, src, rect, area, score, photoHint });
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    if (detailPhoto) return candidates.length ? [candidates[0]] : [];
+    // In image recommendation grids, illuminate each sizeable visible card, but
+    // cap the count to keep the CSS filter workload predictable.
+    const selected = [];
+    const seenSources = new Set();
+    for (const item of candidates) {
+      if (seenSources.has(item.src)) continue;
+      if (!item.photoHint && !isRecommendationSurface && selected.length > 0) continue;
+      seenSources.add(item.src);
+      selected.push(item);
+      if (selected.length >= (isRecommendationSurface ? 8 : 4)) break;
+    }
+    return selected;
+  }
+  function findImageGlowHost(image) {
+    if (!image || !image.isConnected) return null;
+    const imageRect = elementRect(image);
+    let node = image.parentElement;
+    for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
+      const rect = elementRect(node);
+      if (rect.width >= imageRect.width * 0.88 && rect.height >= imageRect.height * 0.88 &&
+          rect.width <= imageRect.width * 1.45 && rect.height <= imageRect.height * 1.45) return node;
+    }
+    return image.parentElement || null;
+  }
+  function inlineStyleSnapshot(element, property) {
+    return { value: element.style.getPropertyValue(property), priority: element.style.getPropertyPriority(property) };
+  }
+  function restoreInlineStyle(element, property, snapshot) {
+    if (!element || !snapshot) return;
+    if (snapshot.value) element.style.setProperty(property, snapshot.value, snapshot.priority);
+    else element.style.removeProperty(property);
+  }
+  function imageCssUrl(src) {
+    return 'url("' + String(src).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '') + '")';
+  }
+  function applyImageGlow(image, src) {
+    const host = findImageGlowHost(image);
+    if (!host || host === image) return;
+    let saved = imageGlowEntries.get(image);
+    if (saved && saved.host !== host) {
+      restoreImageGlow(image);
+      saved = null;
+    }
+    if (!saved) {
+      let hostState = imageGlowHostEntries.get(host);
+      if (!hostState) {
+        const computed = getComputedStyle(host);
+        hostState = {
+          position: inlineStyleSnapshot(host, 'position'),
+          isolation: inlineStyleSnapshot(host, 'isolation'),
+          overflow: inlineStyleSnapshot(host, 'overflow'),
+          users: new Set()
+        };
+        if (computed.position === 'static') host.style.setProperty('position', 'relative', 'important');
+        if (computed.isolation !== 'isolate') host.style.setProperty('isolation', 'isolate', 'important');
+        // A soft halo should be allowed to extend just outside the image wrapper.
+        if (computed.overflowX !== 'visible' || computed.overflowY !== 'visible') host.style.setProperty('overflow', 'visible', 'important');
+        imageGlowHostEntries.set(host, hostState);
+      }
+      const glow = document.createElement('div');
+      glow.setAttribute('data-octo-ambient-image-glow-layer', '1');
+      glow.setAttribute('aria-hidden', 'true');
+      glow.style.setProperty('position', 'absolute', 'important');
+      glow.style.setProperty('left', '-18%', 'important');
+      glow.style.setProperty('top', '-18%', 'important');
+      glow.style.setProperty('width', '136%', 'important');
+      glow.style.setProperty('height', '136%', 'important');
+      glow.style.setProperty('z-index', '-1', 'important');
+      glow.style.setProperty('pointer-events', 'none', 'important');
+      glow.style.setProperty('background-repeat', 'no-repeat', 'important');
+      glow.style.setProperty('background-position', 'center', 'important');
+      glow.style.setProperty('background-size', 'cover', 'important');
+      glow.style.setProperty('border-radius', 'inherit', 'important');
+      glow.style.setProperty('will-change', 'filter, opacity', 'important');
+      host.insertBefore(glow, host.firstChild);
+      saved = { host, glow, source: '', hadMarker: image.hasAttribute('data-octo-ambient-image-glow') };
+      imageGlowEntries.set(image, saved);
+      hostState.users.add(image);
+    }
+    if (!saved.glow.isConnected) saved.host.insertBefore(saved.glow, saved.host.firstChild);
+    const blur = Math.max(12, Math.min(96, Number(config.blur) || 42));
+    const alpha = Math.max(0, Math.min(0.95, effectiveAmbientOpacity() * 0.9));
+    saved.glow.style.setProperty('background-image', imageCssUrl(src), 'important');
+    saved.glow.style.setProperty('filter', 'blur(' + Math.round(blur * 0.72) + 'px) saturate(1.35) brightness(1.12)', 'important');
+    saved.glow.style.setProperty('opacity', alpha.toFixed(3), 'important');
+    saved.source = src;
+    image.setAttribute('data-octo-ambient-image-glow', '1');
+  }
+  function restoreImageGlow(image) {
+    const saved = imageGlowEntries.get(image);
+    if (!saved) return;
+    if (saved.glow && saved.glow.parentNode) saved.glow.parentNode.removeChild(saved.glow);
+    if (!saved.hadMarker) image.removeAttribute('data-octo-ambient-image-glow');
+    const host = saved.host;
+    const hostState = host && imageGlowHostEntries.get(host);
+    if (hostState) {
+      hostState.users.delete(image);
+      if (hostState.users.size === 0) {
+        restoreInlineStyle(host, 'position', hostState.position);
+        restoreInlineStyle(host, 'isolation', hostState.isolation);
+        restoreInlineStyle(host, 'overflow', hostState.overflow);
+        imageGlowHostEntries.delete(host);
+      }
+    }
+    imageGlowEntries.delete(image);
+  }
+  function restoreAllImageGlows() {
+    imageGlowEntries.forEach((saved, image) => restoreImageGlow(image));
+    lastImageGlowCount = 0;
+  }
+  function scanAndApplyImageGlows() {
+    if (!config.enabled) { restoreAllImageGlows(); return 0; }
+    const selected = pickAmbientImages();
+    const desired = new Set(selected.map((item) => item.image));
+    imageGlowEntries.forEach((saved, image) => { if (!desired.has(image) || !image.isConnected) restoreImageGlow(image); });
+    selected.forEach((item) => {
+      applyImageGlow(item.image, item.src);
+    });
+    lastImageGlowCount = selected.length;
+    return selected.length;
+  }
   function mixColor(from, to, amount) {
     if (!from) return to;
     return {
@@ -1795,22 +2040,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       b: Math.round(from.b + (to.b - from.b) * amount)
     };
   }
-  function updateColorEffects(color) {
-    if (!color) return;
-    const intensity = Math.max(0, Math.min(1, Number(config.glow_intensity) / 100));
-    const opacity = Math.max(0, Math.min(1, Number(config.opacity) / 100)) * intensity;
-    const blur = Math.max(1, Number(config.blur) || 1);
-    const spread = Math.max(0, blur * 0.34 * intensity);
-    const rgb = color.r + ', ' + color.g + ', ' + color.b;
-    const shadow = '0 0 ' + blur.toFixed(1) + 'px ' + spread.toFixed(1) + 'px rgba(' + rgb + ', ' + Math.min(1, opacity * 1.15).toFixed(3) + '), ' +
-      '0 0 ' + (blur * 1.9).toFixed(1) + 'px ' + (spread * 1.8).toFixed(1) + 'px rgba(' + rgb + ', ' + Math.min(1, opacity * 0.52).toFixed(3) + ')';
-    if (shadow !== lastShadow) { glow.style.boxShadow = shadow; lastShadow = shadow; }
-    glow.style.opacity = opacity > 0 ? '1' : '0';
-  }
   function resizeBackgroundCanvas() {
     if (!backgroundContext) return;
     // One low-resolution shared frame replaces many full-size independently blurred canvases.
-    const maxSide = 720;
+    const maxSide = 600;
     const scale = Math.min(1, maxSide / Math.max(window.innerWidth, window.innerHeight));
     const width = Math.max(1, Math.round(window.innerWidth * scale));
     const height = Math.max(1, Math.round(window.innerHeight * scale));
@@ -1824,32 +2057,91 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     const intensity = Math.max(0, Math.min(1, Number(config.glow_intensity) / 100));
     return Math.max(0, Math.min(1, Number(config.opacity) / 100)) * (0.25 + 0.75 * intensity);
   }
-  function styleBackground() {
-    const intensity = Math.max(0, Math.min(1, Number(config.glow_intensity) / 100));
-    backgroundCanvas.style.filter = 'none';
-    backgroundCanvas.style.opacity = String(effectiveAmbientOpacity());
-    backgroundCanvas.style.transform = 'none';
-    backgroundFallback.style.background = 'radial-gradient(ellipse at center, ' + config.fixed_color + ' 0%, transparent 76%)';
-    backgroundFallback.style.opacity = String(effectiveAmbientOpacity());
-    if (config.color_mode === 'fixed') {
-      tint.style.backgroundColor = config.fixed_color;
-      tint.style.opacity = String(Math.max(0, Math.min(0.35, intensity * 0.22)));
-    } else {
-      tint.style.opacity = '0';
+  function dimmingAmount(key) {
+    if (config.dimming_mode !== 'black' && config.dimming_mode !== 'theme') return 0;
+    return Math.max(0, Math.min(0.8, Number(config[key]) / 100 || 0));
+  }
+  function dimmingGradient(key) {
+    const amount = dimmingAmount(key);
+    if (amount <= 0) return 'none';
+    if (config.dimming_mode === 'theme') {
+      const color = config.theme_dimming_color || '#8d7cff';
+      const tint = 'color-mix(in srgb, ' + color + ' ' + Math.round(amount * 100) + '%, transparent)';
+      return 'linear-gradient(' + tint + ', ' + tint + ')';
     }
+    const black = 'rgba(0, 0, 0, ' + amount.toFixed(3) + ')';
+    return 'linear-gradient(' + black + ', ' + black + ')';
+  }
+  function applyCanvasDimming(context, width, height, key) {
+    const amount = dimmingAmount(key);
+    if (!context || amount <= 0 || width < 1 || height < 1) return;
+    context.save();
+    context.filter = 'none';
+    if (config.dimming_mode === 'theme') {
+      context.globalCompositeOperation = 'multiply';
+      context.globalAlpha = amount;
+      context.fillStyle = config.theme_dimming_color || '#8d7cff';
+    } else {
+      context.globalCompositeOperation = 'source-over';
+      context.globalAlpha = 1;
+      context.fillStyle = 'rgba(0, 0, 0, ' + amount.toFixed(3) + ')';
+    }
+    context.fillRect(0, 0, width, height);
+    context.restore();
+  }
+  function coverDimmingKey(kind) {
+    if (kind === 'comments-panel') return 'comments_dimming';
+    if (kind === 'player-container') return 'backdrop_dimming';
+    return '';
+  }
+  function applyFallbackDimming(entry) {
+    if (!entry || !entry.fallback) return;
+    const key = coverDimmingKey(entry.kind);
+    entry.fallback.style.backgroundImage = key ? dimmingGradient(key) : 'none';
+    const amount = key ? dimmingAmount(key) : 0;
+    entry.fallback.style.filter = amount > 0 && config.dimming_mode === 'theme' ? 'brightness(' + (1 - amount * 0.35).toFixed(3) + ')' : 'none';
+  }
+
+  function styleBackground() {
+    backgroundCanvas.style.filter = 'none';
+    backgroundCanvas.style.opacity = '1';
+    backgroundCanvas.style.transform = 'none';
+    backgroundFallback.style.background = rgbCss(sharedBaseRgb());
+    backgroundFallback.style.backgroundImage = dimmingGradient('background_dimming');
+    const backgroundAmount = dimmingAmount('background_dimming');
+    backgroundFallback.style.filter = backgroundAmount > 0 && config.dimming_mode === 'theme' ? 'brightness(' + (1 - backgroundAmount * 0.35).toFixed(3) + ')' : 'none';
+    backgroundFallback.style.opacity = '0';
   }
   function updateCoverFallbacks() {
-    const color = lastColor || fallbackColor();
-    const value = 'rgb(' + color.r + ', ' + color.g + ', ' + color.b + ')';
-    const opacity = String(effectiveAmbientOpacity());
+    const value = rgbCss(fallbackCompositeColor());
     coverEntries.forEach((entry) => {
-      if (entry.fallback) entry.fallback.style.background = 'radial-gradient(ellipse at center, ' + value + ' 0%, ' + value + ' 68%, rgba(' + color.r + ', ' + color.g + ', ' + color.b + ', 1) 100%)';
+      if (entry.fallback) { entry.fallback.style.background = value; applyFallbackDimming(entry); }
       if (entry.canvas) {
         entry.canvas.style.filter = 'none';
-        entry.canvas.style.opacity = opacity;
+        entry.canvas.style.opacity = '1';
       }
     });
     updateVideoShadow(currentVideo);
+  }
+  function showFallbackPlanes() {
+    const value = rgbCss(fallbackCompositeColor());
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.background = value;
+    backgroundFallback.style.backgroundImage = dimmingGradient('background_dimming');
+    const backgroundAmount = dimmingAmount('background_dimming');
+    backgroundFallback.style.filter = backgroundAmount > 0 && config.dimming_mode === 'theme' ? 'brightness(' + (1 - backgroundAmount * 0.35).toFixed(3) + ')' : 'none';
+    backgroundFallback.style.opacity = '1';
+    coverEntries.forEach((entry) => {
+      if (!entry || !entry.host || !entry.host.isConnected || !entry.surface) return;
+      if (entry.fallback) {
+        entry.fallback.style.background = value;
+        applyFallbackDimming(entry);
+        entry.fallback.style.opacity = '1';
+      }
+      if (entry.canvas) entry.canvas.style.opacity = '0';
+      entry.fallbackActive = true;
+      entry.surface.style.opacity = '1';
+    });
   }
 
   function drawVideoViewportCrop(ctx, video, hostRect, pixelWidth, pixelHeight) {
@@ -1887,14 +2179,12 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     if (!backgroundContext || !backgroundFrameSequence || !backgroundCanvas.width || !backgroundCanvas.height ||
         !lastBackgroundFrame || now - lastBackgroundFrame > 650) {
       if (video && video.isConnected) {
-        const color = lastColor || fallbackColor();
-        const rgb = color.r + ', ' + color.g + ', ' + color.b;
-        const opacity = String(effectiveAmbientOpacity());
+        const fallbackValue = rgbCss(fallbackCompositeColor());
         coverEntries.forEach((entry) => {
           if (!entry.surface || !entry.host || !entry.host.isConnected) return;
           if (entry.fallback) {
-            entry.fallback.style.background = 'radial-gradient(ellipse at center, rgba(' + rgb + ', 1) 0%, rgba(' + rgb + ', 0.90) 68%, rgba(' + rgb + ', 0.72) 100%)';
-            entry.fallback.style.opacity = opacity;
+            entry.fallback.style.background = fallbackValue;
+            entry.fallback.style.opacity = '1';
           }
           if (entry.canvas) entry.canvas.style.opacity = '0';
           entry.fallbackActive = true;
@@ -1912,9 +2202,18 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     if (!layoutDue && !frameDue) return;
     lastCoverLayoutDrawAt = now;
     lastCoverFrameDrawn = backgroundFrameSequence;
-    const entries = Array.from(coverEntries.values()).filter((entry) => entry.host && entry.host.isConnected && entry.context && ensureCoverSurfaceAttached(entry));
-    const frameOpacity = effectiveAmbientOpacity();
+    const entries = Array.from(coverEntries.values()).filter((entry) => entry.host && entry.host.isConnected && ensureCoverSurfaceAttached(entry));
     entries.forEach((entry) => {
+      if (!entry.context) {
+        const fallbackValue = rgbCss(fallbackCompositeColor());
+        entry.fallback.style.background = fallbackValue;
+        applyFallbackDimming(entry);
+        entry.fallback.style.opacity = '1';
+        entry.canvas.style.opacity = '0';
+        entry.fallbackActive = true;
+        entry.surface.style.opacity = '1';
+        return;
+      }
       const hostRect = elementRect(entry.host);
       const clip = visibleClipRect(entry.host);
       if (clip.width < 2 || clip.height < 2 || hostRect.width < 2 || hostRect.height < 2) {
@@ -1948,7 +2247,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         entry.surface.style.bottom = 'auto';
       }
       entry.surface.style.overflow = entry.kind === 'comments-list-layer' ? 'visible' : 'hidden';
-      entry.canvas.style.opacity = String(frameOpacity);
+      entry.canvas.style.opacity = '1';
       entry.fallback.style.opacity = '0';
       entry.fallbackActive = false;
       entry.surface.style.opacity = entry.hasDrawn ? '1' : '0';
@@ -1956,7 +2255,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       entry.attempts += 1;
       try {
         const dpr = Math.min(1, Math.max(0.5, Number(window.devicePixelRatio) || 1));
-        const maxSide = 680;
+        const maxSide = 520;
         const scale = Math.min(dpr, maxSide / Math.max(clip.width, clip.height));
         const width = Math.max(1, Math.round(clip.width * scale));
         const height = Math.max(1, Math.round(clip.height * scale));
@@ -1979,6 +2278,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         const sb = Math.min(backgroundCanvas.height, clip.bottom * sourceScaleY);
         if (sr <= sx || sb <= sy) throw new Error('EmptyViewportCrop');
         ctx.drawImage(backgroundCanvas, sx, sy, sr - sx, sb - sy, 0, 0, width, height);
+        const localDimmingKey = coverDimmingKey(entry.kind);
+        if (localDimmingKey) applyCanvasDimming(ctx, width, height, localDimmingKey);
 
         // The player is only a backdrop. Expand the clear-out by 2 CSS px to remove
         // antialiased edge contours and guarantee that no ambient pixels sit over video.
@@ -2023,34 +2324,129 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         entry.error = '';
       } catch (error) {
         entry.error = error && error.name ? error.name : String(error || 'CanvasDrawError');
-        entry.surface.style.opacity = '0';
+        const fallbackValue = rgbCss(fallbackCompositeColor());
+        entry.fallback.style.background = fallbackValue;
+        applyFallbackDimming(entry);
+        entry.fallback.style.opacity = '1';
+        entry.canvas.style.opacity = '0';
+        entry.fallbackActive = true;
+        entry.surface.style.opacity = '1';
       }
     });
   }
 
+  function drawPhotoBackground(now) {
+    const picked = pickAmbientImages();
+    const selected = picked && picked.length ? picked[0] : null;
+    const image = selected && selected.image;
+    if (!image || !image.isConnected || !image.complete || (image.naturalWidth || 0) < 120 || (image.naturalHeight || 0) < 120) {
+      if (!lastPhotoSource || now - lastPhotoDrawAt > 700) {
+        backgroundCanvas.style.opacity = '0';
+        backgroundFallback.style.opacity = '0';
+      }
+      return false;
+    }
+    const src = selected.src || imageSourceFor(image);
+    const rect = elementRect(image);
+    const sourceKey = [window.location.pathname, src, Math.round(rect.width), Math.round(rect.height)].join('|');
+    const redrawInterval = Math.max(180, 1000 / targetFpsValue());
+    if (sourceKey === lastPhotoSource && now - lastPhotoDrawAt < redrawInterval) {
+      backgroundCanvas.style.opacity = '1';
+      backgroundFallback.style.opacity = '0';
+      return true;
+    }
+    if (!backgroundContext) {
+      showFallbackPlanes();
+      return false;
+    }
+    try {
+      resizeBackgroundCanvas();
+      const width = backgroundCanvas.width, height = backgroundCanvas.height;
+      const scaleX = width / Math.max(1, window.innerWidth);
+      const scaleY = height / Math.max(1, window.innerHeight);
+      const blur = Math.max(0, Math.min(120, Number(config.blur) || 0));
+      const brightness = Math.max(0, Math.min(2, Number(config.brightness) / 100));
+      const saturation = Math.max(0, Math.min(2, Number(config.saturation) / 100));
+      const base = sharedBaseRgb();
+      backgroundContext.save();
+      backgroundContext.filter = 'none';
+      backgroundContext.globalAlpha = 1;
+      backgroundContext.fillStyle = rgbCss(base);
+      backgroundContext.fillRect(0, 0, width, height);
+      backgroundContext.filter = 'blur(' + (blur * Math.min(scaleX, scaleY)).toFixed(2) + 'px) brightness(' + brightness.toFixed(2) + ') saturate(' + saturation.toFixed(2) + ')';
+      backgroundContext.globalAlpha = effectiveAmbientOpacity();
+      const mode = ['fullscreen', 'cover', 'stretch', 'contain'].includes(config.size_mode) ? config.size_mode : 'fullscreen';
+      if (mode === 'stretch') {
+        backgroundContext.drawImage(image, 0, 0, width, height);
+      } else {
+        let scale = mode === 'contain'
+          ? Math.min(width / image.naturalWidth, height / image.naturalHeight)
+          : Math.max(width / image.naturalWidth, height / image.naturalHeight);
+        if (mode === 'cover') scale *= 1.08;
+        const drawWidth = image.naturalWidth * scale;
+        const drawHeight = image.naturalHeight * scale;
+        backgroundContext.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
+      }
+      backgroundContext.restore();
+      applyCanvasDimming(backgroundContext, width, height, 'background_dimming');
+      backgroundCanvas.style.opacity = '1';
+      backgroundFallback.style.opacity = '0';
+      lastBackgroundError = '';
+      lastBackgroundFrame = now;
+      backgroundFrameSequence += 1;
+      lastPhotoSource = sourceKey;
+      lastPhotoDrawAt = now;
+      lastDrawnIdentity = 'photo:' + sourceKey;
+      lastDrawnTime = -1;
+      return true;
+    } catch (error) {
+      try { backgroundContext.restore(); } catch (_) {}
+      lastBackgroundError = error && error.name ? error.name : 'PhotoDrawError';
+      showFallbackPlanes();
+      return false;
+    }
+  }
+
   function drawBackground(video, now) {
     if (!backgroundContext) {
-      backgroundCanvas.style.opacity = '0';
       lastBackgroundError = 'Canvas2DUnavailable';
+      showFallbackPlanes();
       return;
     }
-    if (!video || !video.isConnected || !video.videoWidth || !video.videoHeight) {
+    if (!video || !video.isConnected) {
+      if (isPhotoDetailRoute() && drawPhotoBackground(now)) return;
       backgroundCanvas.style.opacity = '0';
+      backgroundFallback.style.opacity = '0';
+      return;
+    }
+    if (!video.videoWidth || !video.videoHeight) {
+      showFallbackPlanes();
       return;
     }
     if (video.readyState < 2) {
-      // readyState can briefly fall to HAVE_METADATA when TikTok swaps decoders.
-      // Keep the last good Ambient frame for 1.8s instead of blanking every layer.
-      if (lastBackgroundFrame && now - lastBackgroundFrame <= 1800) {
-        backgroundCanvas.style.opacity = String(effectiveAmbientOpacity());
+      // Keep the last good frame briefly during decoder swaps; after that, use
+      // the fallback color rather than exposing a transparent player underlay.
+      if (lastBackgroundFrame && lastDrawnIdentity === currentIdentity && now - lastBackgroundFrame <= 360) {
+        backgroundCanvas.style.opacity = '1';
+        backgroundFallback.style.opacity = '0';
         return;
       }
-      backgroundCanvas.style.opacity = '0';
+      showFallbackPlanes();
       return;
+    }
+    if (backgroundBlockedIdentity && backgroundBlockedIdentity === currentIdentity && now < backgroundRetryAt) {
+      showFallbackPlanes();
+      return;
+    }
+    if (backgroundBlockedIdentity === currentIdentity) {
+      backgroundBlockedIdentity = '';
+      backgroundRetryAt = 0;
     }
     // A paused video has no new frames to sample. Keep the last good image instead
     // of repeatedly sampling an opacity-zero/paused renderer or letting it time out.
-    if (video.paused && lastBackgroundFrame && backgroundFrameSequence > 0) {
+    // Never keep the previous video's frame after the source changed or was seeked.
+    const sourceChanged = lastDrawnIdentity !== currentIdentity || Math.abs((Number(video.currentTime) || 0) - lastDrawnTime) > 0.05;
+    if (video.paused && lastBackgroundFrame && backgroundFrameSequence > 0 && !sourceChanged) {
       lastBackgroundFrame = now;
       return;
     }
@@ -2065,10 +2461,17 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       const blur = Math.max(0, Math.min(120, Number(config.blur) || 0));
       const brightness = Math.max(0, Math.min(2, Number(config.brightness) / 100));
       const saturation = Math.max(0, Math.min(2, Number(config.saturation) / 100));
-      // Blur is applied once to this small shared frame, then copied to all cover layers.
-      backgroundContext.clearRect(0, 0, width, height);
+      // Compose the video into one opaque page-base frame. The same pixels are
+      // then copied into underlay canvases at opacity 1, so the two layers cannot
+      // acquire different hues from different parent backgrounds.
+      const base = sharedBaseRgb();
       backgroundContext.save();
+      backgroundContext.filter = 'none';
+      backgroundContext.globalAlpha = 1;
+      backgroundContext.fillStyle = rgbCss(base);
+      backgroundContext.fillRect(0, 0, width, height);
       backgroundContext.filter = 'blur(' + (blur * Math.min(scaleX, scaleY)).toFixed(2) + 'px) brightness(' + brightness.toFixed(2) + ') saturate(' + saturation.toFixed(2) + ')';
+      backgroundContext.globalAlpha = effectiveAmbientOpacity();
       const mode = ['fullscreen', 'cover', 'stretch', 'contain'].includes(config.size_mode) ? config.size_mode : 'fullscreen';
       if (mode === 'stretch') {
         backgroundContext.drawImage(video, 0, 0, width, height);
@@ -2081,228 +2484,589 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         backgroundContext.drawImage(video, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
       }
       backgroundContext.restore();
-      const opacity = effectiveAmbientOpacity();
-      backgroundCanvas.style.opacity = String(opacity);
+      applyCanvasDimming(backgroundContext, width, height, 'background_dimming');
+      backgroundCanvas.style.opacity = '1';
       backgroundFallback.style.opacity = '0';
       lastBackgroundError = '';
       lastBackgroundFrame = now;
+      lastDrawnIdentity = currentIdentity;
+      lastDrawnTime = Number(video.currentTime) || 0;
       backgroundFrameSequence += 1;
       frameCount += 1;
     } catch (error) {
       try { backgroundContext.restore(); } catch (_) {}
       lastBackgroundError = error && error.name ? error.name : 'CanvasDrawError';
-      backgroundCanvas.style.opacity = '0';
-      backgroundFallback.style.opacity = '0';
-      coverEntries.forEach((entry) => { if (entry.surface) entry.surface.style.opacity = '0'; });
+      backgroundBlockedIdentity = currentIdentity;
+      backgroundRetryAt = now + 1800;
+      showFallbackPlanes();
     }
   }
 
-  // getPaintedVideoRect is defined above activeVideo() and also handles zero-size source boxes.
-  function updateVideoShadow(video) {
-    const opacity = Math.max(0, Math.min(1, Number(config.video_shadow_opacity) / 100));
-    const blur = Math.max(0, Math.min(120, Number(config.video_shadow_blur) || 0));
-    let globalShadow = '';
-    let globalRadius = '0px';
-    if (video && video.isConnected) {
-      const videoRect = getPaintedVideoRect(video);
-      const hostInfo = videoPlayerHost(video);
-      const hostRect = hostInfo && hostInfo.rect ? hostInfo.rect : elementRect(video);
-      if (videoRect && hostRect) {
-        globalRadius = getComputedStyle(video).borderRadius || '0px';
-        const letterboxed = videoRect.width >= hostRect.width * 0.86 && videoRect.height <= hostRect.height * 0.84;
-        videoShadowMode = letterboxed ? 'letterbox-no-bottom-drop' : 'normal-offset';
-        // A single geometry/style calculation feeds both visible planes, so the
-        // sliders always affect the video underlay and the full-window background.
-        globalShadow = letterboxed
-          ? '0 -8px ' + blur.toFixed(1) + 'px rgba(0, 0, 0, ' + (opacity * 0.38).toFixed(3) + '), ' +
-            '-5px 0 ' + blur.toFixed(1) + 'px rgba(0, 0, 0, ' + (opacity * 0.28).toFixed(3) + '), ' +
-            '5px 0 ' + blur.toFixed(1) + 'px rgba(0, 0, 0, ' + (opacity * 0.28).toFixed(3) + ')'
-          : '0 14px ' + blur.toFixed(1) + 'px ' + Math.max(0, blur * 0.22).toFixed(1) + 'px rgba(0, 0, 0, ' + opacity.toFixed(3) + '), ' +
-            '0 3px ' + Math.max(1, blur * 0.48).toFixed(1) + 'px rgba(0, 0, 0, ' + (opacity * 0.82).toFixed(3) + ')';
-      }
-    }
-    backgroundShadow.style.boxShadow = globalShadow || 'none';
-    backgroundShadow.style.borderRadius = globalRadius;
-    backgroundShadow.style.opacity = globalShadow && opacity > 0 && blur > 0 ? '1' : '0';
-
-    let selected = null;
-    if (video && video.isConnected) {
-      coverEntries.forEach((entry) => {
-        if (entry.kind === 'player-container' && entry.host && entry.host.isConnected && entry.host.contains(video)) {
-          if (!selected || entry.depth < selected.depth) selected = entry;
-        }
-      });
-    }
-    coverEntries.forEach((entry) => {
-      if (!entry.videoShadow) return;
-      if (entry !== selected || !globalShadow) { entry.videoShadow.style.opacity = '0'; return; }
-      const hostRect = entry.host.getBoundingClientRect();
-      const videoRect = getPaintedVideoRect(video);
-      if (!videoRect) { entry.videoShadow.style.opacity = '0'; return; }
-      entry.videoShadow.style.left = (videoRect.left - hostRect.left).toFixed(1) + 'px';
-      entry.videoShadow.style.top = (videoRect.top - hostRect.top).toFixed(1) + 'px';
-      entry.videoShadow.style.width = Math.max(0, videoRect.width).toFixed(1) + 'px';
-      entry.videoShadow.style.height = Math.max(0, videoRect.height).toFixed(1) + 'px';
-      entry.videoShadow.style.borderRadius = globalRadius;
-      entry.videoShadow.style.boxShadow = globalShadow;
-      entry.videoShadow.style.opacity = opacity > 0 && blur > 0 ? '1' : '0';
-    });
+  function restoreVideoShadowFilter(video) {
+    if (!video) return;
+    const saved = videoShadowStyle.get(video);
+    if (!saved) return;
+    if (saved.filter) video.style.setProperty('filter', saved.filter, saved.filterPriority);
+    else video.style.removeProperty('filter');
+    videoShadowStyle.delete(video);
+    if (shadowedVideo === video) shadowedVideo = null;
   }
-
-  function updateLayout(video) {
-    if (!video || !video.isConnected) { glow.style.opacity = '0'; backgroundShadow.style.opacity = '0'; lastRect = null; return; }
-    const rect = getPaintedVideoRect(video);
-    if (!rect || rect.width < 40 || rect.height < 40 || rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
-      glow.style.opacity = '0'; backgroundShadow.style.opacity = '0'; lastRect = null; return;
+  function applyVideoShadowFilter(video, opacity, blur) {
+    if (!video || !video.isConnected) return;
+    if (shadowedVideo && shadowedVideo !== video) restoreVideoShadowFilter(shadowedVideo);
+    let saved = videoShadowStyle.get(video);
+    if (!saved) {
+      const style = video.style;
+      saved = {
+        filter: style.getPropertyValue('filter'),
+        filterPriority: style.getPropertyPriority('filter')
+      };
+      videoShadowStyle.set(video, saved);
     }
-    const radiusText = getComputedStyle(video).borderRadius;
-    const values = [rect.left, rect.top, rect.width, rect.height];
-    let changed = !lastRect;
-    if (lastRect) for (let i = 0; i < values.length; i += 1) if (Math.abs(values[i] - lastRect[i]) > 1.25) { changed = true; break; }
-    if (changed) {
-      const left = rect.left.toFixed(1) + 'px', top = rect.top.toFixed(1) + 'px';
-      const width = rect.width.toFixed(1) + 'px', height = rect.height.toFixed(1) + 'px';
-      glow.style.left = left; glow.style.top = top;
-      glow.style.width = width; glow.style.height = height;
-      backgroundShadow.style.left = left; backgroundShadow.style.top = top;
-      backgroundShadow.style.width = width; backgroundShadow.style.height = height;
-      lastRect = values;
-    }
-    if (radiusText) {
-      glow.style.borderRadius = radiusText;
-      backgroundShadow.style.borderRadius = radiusText;
-    }
-    glow.style.transitionDuration = Math.max(120, 520 / Math.max(0.25, Number(config.animation_speed) || 1)).toFixed(0) + 'ms';
+    shadowedVideo = video;
+    const offset = Math.max(6, Math.round(blur * 0.38));
+    const value = 'drop-shadow(0 ' + offset + 'px ' + Math.max(1, Math.round(blur)) + 'px rgba(0, 0, 0, ' + opacity.toFixed(3) + '))';
+    video.style.setProperty('filter', value, 'important');
   }
-  function targetFpsValue() { return Math.min(60, Math.max(1, Number(config.fps) || 8)); }
-  function scheduleTick() {
-    if (stopped || rafId || frameTimerId) return;
-    if (document.visibilityState === 'hidden') {
-      frameTimerId = window.setTimeout(() => {
-        frameTimerId = 0;
-        if (!stopped) rafId = requestAnimationFrame(tick);
-      }, 1000);
+  // Find the outer painted player region, not only the tight wrapper that
+  // TikTok places directly around the video backing. Some layouts add one or
+  // two larger column/shell layers around that wrapper; the shadow must follow
+  // the largest relevant player surface while avoiding the whole page.
+  function videoShadowRegion(video) {
+    if (!video || !video.isConnected) return null;
+    const mediaRect = getPaintedVideoRect(video) || videoSourceRect(video);
+    if (!mediaRect || mediaRect.width < 80 || mediaRect.height < 60) return null;
+    let best = null;
+    let parent = video.parentElement;
+    for (let depth = 0; parent && depth < 16; depth += 1, parent = parent.parentElement) {
+      if (parent === uiRoot || parent === document.body || parent === document.documentElement) break;
+      const rect = elementRect(parent);
+      if (rect.width < mediaRect.width - 3 || rect.height < mediaRect.height - 3) continue;
+      const contains = rect.left <= mediaRect.left + 4 && rect.top <= mediaRect.top + 4 &&
+        rect.right >= mediaRect.right - 4 && rect.bottom >= mediaRect.bottom - 4;
+      if (!contains) continue;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01) continue;
+      const visible = rectVisibleSize(rect);
+      if (visible.width < 80 || visible.height < 80) continue;
+      // Ignore giant page/content roots. A player frame can be wider/taller
+      // than the media, but it must remain a local region of the viewport.
+      if (rect.width > window.innerWidth * 0.92 || rect.height > window.innerHeight * 1.08) continue;
+      const areaRatio = (rect.width * rect.height) / Math.max(1, mediaRect.width * mediaRect.height);
+      if (areaRatio > 3.8) continue;
+      const signature = ((parent.id || '') + ' ' + classString(parent) + ' ' +
+        (parent.getAttribute('data-e2e') || '')).toLowerCase();
+      const playerLike = /(player|video|browse|recommend|feed|column|container|xgplayer)/i.test(signature);
+      const painted = hasBackdropPaint(parent);
+      // Prefer a painted media/player ancestor. If TikTok uses transparent
+      // wrappers, a clearly named player/column ancestor is also acceptable.
+      if (!painted && !playerLike) continue;
+      const score = (areaRatio * 100) + (painted ? 90 : 0) + (playerLike ? 70 : 0) - depth * 2;
+      if (!best || score > best.score) best = { rect, score, depth, element: parent };
+    }
+    if (best) return best.rect;
+    const hostInfo = isVideoDetailRouteForCurrentPage()
+      ? (detailVideoPlayerHost(video) || videoPlayerHost(video))
+      : videoPlayerHost(video);
+    const hostRect = hostInfo && hostInfo.rect;
+    if (hostRect && hostRect.width >= mediaRect.width - 3 && hostRect.height >= mediaRect.height - 3 &&
+        hostRect.left <= mediaRect.left + 4 && hostRect.top <= mediaRect.top + 4 &&
+        hostRect.right >= mediaRect.right - 4 && hostRect.bottom >= mediaRect.bottom - 4) return hostRect;
+    return mediaRect;
+  }
+  // The media itself receives a black drop-shadow and the independent viewport
+  // frame receives a second, wider shadow around the entire player background.
+  // This deliberately shadows both the video backing and the larger player
+  // region around it; it never uses the sampled Ambient Light colour.
+  function updateVideoShadow(video, knownRect) {
+    const masterEnabled = config.shadows_enabled !== false;
+    const videoEnabled = masterEnabled && config.video_shadow_enabled !== false;
+    const shadowOpacity = Math.max(0, Math.min(1, Number(config.shadow_opacity) / 100));
+    const shadowBlur = Math.max(0, Math.min(120, Number(config.shadow_blur) || 0));
+    if (videoEnabled && video && shadowOpacity > 0 && shadowBlur > 0) {
+      applyVideoShadowFilter(video, shadowOpacity, shadowBlur);
+    } else if (shadowedVideo) {
+      restoreVideoShadowFilter(shadowedVideo);
+    }
+
+    const backdropEnabled = masterEnabled && config.backdrop_shadow_enabled !== false;
+    const backdropOpacity = shadowOpacity;
+    const backdropBlur = shadowBlur;
+    let rect = knownRect !== undefined ? knownRect : null;
+    if (!rect && video && video.isConnected) rect = videoShadowRegion(video);
+    if (!backdropEnabled || !rect || rect.width < 80 || rect.height < 60 ||
+        backdropOpacity <= 0 || backdropBlur <= 0 || rect.bottom < 0 || rect.top > window.innerHeight ||
+        rect.right < 0 || rect.left > window.innerWidth) {
+      if (shadowVisible) { backgroundShadow.style.opacity = '0'; shadowVisible = false; }
+      lastShadowRect = null;
       return;
     }
-    const interval = 1000 / targetFpsValue();
-    const elapsed = performance.now() - lastTickAt;
-    const delay = Math.max(0, interval - elapsed);
-    if (delay > 2) {
+    const blurSize = Math.max(1, backdropBlur);
+    const offset = Math.max(6, Math.round(blurSize * 0.38));
+    const values = [rect.left, rect.top, rect.width, rect.height, blurSize, offset, backdropOpacity];
+    const changed = !lastShadowRect || values.some((value, index) => Math.abs(value - lastShadowRect[index]) > (index < 4 ? 1.25 : 0.001));
+    if (changed) {
+      const style = backgroundShadow.style;
+      style.left = rect.left.toFixed(1) + 'px';
+      style.top = rect.top.toFixed(1) + 'px';
+      style.width = rect.width.toFixed(1) + 'px';
+      style.height = rect.height.toFixed(1) + 'px';
+      style.setProperty('background', 'transparent', 'important');
+      style.setProperty('box-shadow', '0 0 ' + blurSize + 'px ' + Math.max(0, Math.round(blurSize * 0.08)) + 'px rgba(0, 0, 0, ' + backdropOpacity.toFixed(3) + '), 0 ' + offset + 'px ' + blurSize + 'px rgba(0, 0, 0, ' + (backdropOpacity * 0.82).toFixed(3) + ')', 'important');
+      style.setProperty('clip-path', 'none', 'important');
+      style.setProperty('overflow', 'visible', 'important');
+      style.setProperty('filter', 'none', 'important');
+      style.borderRadius = '0';
+      lastShadowRect = values;
+    }
+    if (!shadowVisible) { backgroundShadow.style.opacity = '1'; shadowVisible = true; }
+  }
+
+  function targetFpsValue() { return Math.min(60, Math.max(1, Number(config.fps) || 20)); }
+  function scheduleTick() {
+    if (stopped || rafId || frameTimerId || document.visibilityState === 'hidden') return;
+    // Keep active playback aligned to requestAnimationFrame. Delaying with a timer
+    // and then waiting for another rAF added a second frame of latency and made
+    // the advertised 60 FPS cap behave closer to 30 FPS on 60 Hz displays.
+    const idleWithoutVideo = !currentVideo && lastNoVideoAt && performance.now() - lastNoVideoAt > 3000;
+    if (idleWithoutVideo) {
       frameTimerId = window.setTimeout(() => {
         frameTimerId = 0;
-        if (!stopped) rafId = requestAnimationFrame(tick);
-      }, delay);
+        if (!stopped && document.visibilityState !== 'hidden') rafId = requestAnimationFrame(tick);
+      }, 500);
     } else {
       rafId = requestAnimationFrame(tick);
     }
   }
+  function markLayoutDirty() {
+    lastLayout = 0;
+    lastCoverLayoutDrawAt = 0;
+    // Re-evaluate the player on the next animation frame after any nested
+    // scroll. This covers the detail page's independently scrolling columns.
+    if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
+  }
+  function handleVisibilityChange() {
+    if (document.visibilityState === 'hidden') {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (frameTimerId) window.clearTimeout(frameTimerId);
+      rafId = 0;
+      frameTimerId = 0;
+      return;
+    }
+    lastTickAt = 0;
+    lastLayout = 0;
+    lastCoverScan = 0;
+    lastCoverLayoutDrawAt = 0;
+    scheduleTick();
+  }
+  function clearRenderedMediaFrames() {
+    lastBackgroundFrame = 0;
+    backgroundFrameSequence = 0;
+    lastCoverFrameDrawn = -1;
+    lastCoverLayoutDrawAt = 0;
+    lastDrawnIdentity = '';
+    lastDrawnTime = -1;
+    lastPhotoSource = '';
+    lastPhotoDrawAt = 0;
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.opacity = '0';
+    coverEntries.forEach((entry) => {
+      entry.hasDrawn = false;
+      entry.lastSourceFrame = -1;
+      entry.lastRectKey = '';
+      if (entry.surface) entry.surface.style.opacity = '0';
+      if (entry.canvas) entry.canvas.style.opacity = '0';
+      if (entry.fallback) entry.fallback.style.opacity = '0';
+    });
+  }
+
+  function invalidateVideoSelection(clearCurrent = false) {
+    forceVideoReselect = true;
+    cachedDetailVideo = null;
+    lastVideoSelectionScanAt = 0;
+    lastScan = 0;
+    lastColor = null;
+    currentIdentity = '';
+    lastObservedVideoTime = 0;
+    clearRenderedMediaFrames();
+    if (clearCurrent) {
+      currentVideo = null;
+      observeCurrentVideo(null);
+    }
+    if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
+    backgroundShadow.style.opacity = '0'; shadowVisible = false;
+    lastShadowRect = null;
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.opacity = '0';
+    if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
+  }
+  function handleVideoMediaEvent(event) {
+    if (!event || !event.currentTarget || event.currentTarget !== currentVideo) return;
+    invalidateVideoSelection(false);
+    scheduleCommentsRefresh(75);
+  }
+  function observeCurrentVideo(video) {
+    if (observedCurrentVideo === video) return;
+    if (observedCurrentVideo && currentVideoMediaHandler) {
+      ['loadstart', 'emptied', 'loadedmetadata', 'loadeddata', 'playing', 'seeking', 'seeked', 'ended'].forEach((name) => {
+        observedCurrentVideo.removeEventListener(name, currentVideoMediaHandler, true);
+      });
+    }
+    observedCurrentVideo = video || null;
+    currentVideoMediaHandler = null;
+    if (!video) return;
+    currentVideoMediaHandler = handleVideoMediaEvent;
+    ['loadstart', 'emptied', 'loadedmetadata', 'loadeddata', 'playing', 'seeking', 'seeked', 'ended'].forEach((name) => {
+      video.addEventListener(name, currentVideoMediaHandler, true);
+    });
+  }
+  function handleVideoDomMutation(records) {
+    const now = performance.now();
+    if (now - lastVideoDomMutationAt < 100) return;
+    let relevant = false;
+    for (const record of records || []) {
+      const target = record.target;
+      if (record.type === 'attributes') {
+        if (target && (target.tagName === 'VIDEO' || target.tagName === 'SOURCE')) { relevant = true; break; }
+        if (target && target.querySelector && target.querySelector('video')) { relevant = true; break; }
+      } else if (record.type === 'childList') {
+        const changed = [...Array.from(record.addedNodes || []), ...Array.from(record.removedNodes || [])];
+        if (changed.some((node) => node && node.nodeType === 1 &&
+          ((node.tagName === 'VIDEO') || (node.tagName === 'SOURCE') ||
+           (node.querySelector && node.querySelector('video, source'))))) { relevant = true; break; }
+      }
+    }
+    if (!relevant) return;
+    lastVideoDomMutationAt = now;
+    invalidateVideoSelection(false);
+  }
+  function handleScrollEnd() {
+    // Do not keep the previous element through a completed swipe. Hide its
+    // shadow/frame immediately; the next scan must discover the new active item.
+    invalidateVideoSelection(true);
+    observeCurrentVideo(null);
+  }
+  function handleWheel() {
+    // A wheel event can precede the actual scroll transition, so rescore without
+    // clearing the current player until the scroll settles.
+    forceVideoReselect = true;
+    cachedDetailVideo = null;
+    lastVideoSelectionScanAt = 0;
+    markLayoutDirty();
+  }
+  window.addEventListener('scroll', markLayoutDirty, { passive: true, capture: true });
+  window.addEventListener('scrollend', handleScrollEnd, { passive: true, capture: true });
+  window.addEventListener('wheel', handleWheel, { passive: true, capture: true });
+  document.addEventListener('click', handleCommentsInteraction, true);
+  document.addEventListener('transitionend', handleCommentsTransition, true);
+  document.addEventListener('animationend', handleCommentsTransition, true);
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    videoDomObserver = new MutationObserver(handleVideoDomMutation);
+    videoDomObserver.observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ['src', 'poster', 'data-video-id', 'data-item-id']
+    });
+  }
+  window.addEventListener('resize', markLayoutDirty, { passive: true });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('scroll', markLayoutDirty, { passive: true });
+    window.visualViewport.addEventListener('resize', markLayoutDirty, { passive: true });
+  }
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  const handleHistoryNavigation = () => {
+    forceVideoReselect = true;
+    cachedDetailVideo = null;
+    lastVideoSelectionScanAt = 0;
+    if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
+    observeCurrentVideo(null);
+    backgroundShadow.style.opacity = '0'; shadowVisible = false;
+    lastShadowRect = null;
+    currentVideo = null;
+    currentIdentity = '';
+    lastColor = null;
+    lastDrawnIdentity = '';
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.opacity = '0';
+    markLayoutDirty();
+  };
+  window.addEventListener('popstate', handleHistoryNavigation);
+  window.addEventListener('hashchange', handleHistoryNavigation);
+  window.addEventListener('pageshow', handleHistoryNavigation);
+  // Watchdog: if the render loop was lost (page transition, throttled timers) restart it.
+  watchdogId = window.setInterval(() => {
+    if (stopped || document.visibilityState === 'hidden') return;
+    if (performance.now() - lastTickAt > 4000) {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (frameTimerId) window.clearTimeout(frameTimerId);
+      rafId = 0; frameTimerId = 0;
+      scheduleTick();
+    }
+  }, 2000);
+
+  let tickErrorCount = 0;
+  let lastNoVideoAt = 0;
+  function safeStep(label, fn) {
+    try { return fn(); }
+    catch (error) {
+      tickErrorCount += 1;
+      if (tickErrorCount <= 5) { try { console.debug('[Ambient Light] ' + label + ':', error); } catch (_) {} }
+      return undefined;
+    }
+  }
+  function resetRouteState() {
+    if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
+    observeCurrentVideo(null);
+    backgroundShadow.style.opacity = '0'; shadowVisible = false;
+    lastShadowRect = null;
+    currentVideo = null;
+    forceVideoReselect = true;
+    cachedDetailVideo = null;
+    currentIdentity = '';
+    lastDrawnIdentity = '';
+    lastPhotoSource = '';
+    lastPhotoDrawAt = 0;
+    lastVideoCandidateAt = 0;
+    lastVideoSelectionScanAt = 0;
+    blockedIdentity = '';
+    backgroundBlockedIdentity = '';
+    backgroundRetryAt = 0;
+    lastColor = null;
+    lastRect = null; lastShadowRect = null;
+    lastBackgroundFrame = 0;
+    backgroundFrameSequence = 0;
+    lastCoverFrameDrawn = -1;
+    lastScan = 0;
+    lastLayout = 0;
+    lastCoverScan = 0;
+    lastCoverLayoutDrawAt = 0;
+    lastBackgroundError = '';
+    lastImageScanAt = 0;
+    restoreAllImageGlows();
+    paintedRectCache = null;
+    coverEntries.forEach((entry) => { entry.hasDrawn = false; entry.lastSourceFrame = -1; entry.lastRectKey = ''; if (entry.surface) entry.surface.style.opacity = '0'; });
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.opacity = '0';
+    if (shadowVisible) { backgroundShadow.style.opacity = '0'; shadowVisible = false; }
+  }
   function tick(now) {
     rafId = 0;
     if (stopped) return;
-    if (document.visibilityState !== 'hidden') {
-      lastTickAt = now;
-      const layoutInterval = 1000 / targetFpsValue();
-      if (now - lastLayout >= layoutInterval) {
-        const candidateVideo = activeVideo();
-        if (candidateVideo) {
-          const identity = identityFor(candidateVideo);
-          if (identity !== currentIdentity) {
-            currentIdentity = identity;
-            blockedIdentity = '';
+    const frameInterval = 1000 / targetFpsValue();
+    if (lastTickAt && now - lastTickAt < frameInterval - 0.5) {
+      scheduleTick();
+      return;
+    }
+    try {
+      if (document.visibilityState !== 'hidden') {
+        lastTickAt = now;
+        frameStamp += 1;
+        safeStep('shadow-host', () => {
+          const liveShadowHost = document.body || document.documentElement;
+          if (backgroundShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(backgroundShadow);
+          if (layer.parentNode !== (document.body || document.documentElement)) (document.body || document.documentElement).insertBefore(layer, (document.body || document.documentElement).firstChild);
+        });
+        const nextHref = window.location.href;
+        if (nextHref !== currentHref) {
+          // TikTok changes tabs and detail pages without a full reload. Drop the
+          // previous route's media reference before selecting the new page player.
+          currentHref = nextHref;
+          detailRouteCache = null;
+          safeStep('route-reset', resetRouteState);
+        }
+        const layoutInterval = 1000 / targetFpsValue();
+        if (currentVideo && currentVideo.isConnected) {
+          const currentTime = Number(currentVideo.currentTime) || 0;
+          const loopedOrRestarted = lastObservedVideoTime > 0.3 && currentTime < lastObservedVideoTime - 0.6;
+          if (loopedOrRestarted) {
+            clearRenderedMediaFrames();
             lastColor = null;
             lastScan = 0;
-            // Do not discard the previous good frame while TikTok swaps the
-            // decoder for the next SPA video. drawBackground keeps it briefly.
-            lastShadow = '';
-            lastCanvasError = '';
-            lastBackgroundError = '';
-            // Reuse connected cover surfaces while switching SPA videos.
-            coverEntries.forEach((entry) => { entry.lastSourceFrame = -1; entry.lastRectKey = ''; });
-            lastCoverScan = 0;
+            lastShadowRect = null;
+            lastObservedVideoTime = currentTime;
+            updateVideoShadow(currentVideo);
+            scheduleCommentsRefresh(55);
+          } else {
+            lastObservedVideoTime = currentTime;
           }
-          currentVideo = candidateVideo;
-          lastVideoCandidateAt = now;
-        } else if (currentVideo && currentVideo.isConnected &&
-                   currentVideo.videoWidth > 0 && currentVideo.videoHeight > 0 &&
-                   (currentVideo.paused || currentVideo.ended || now - lastVideoCandidateAt < 5000)) {
-          // Keep the selected element during short decoder stalls (readyState 1).
-          // The last valid frame remains visible; this avoids an Ambient Light flash-off.
-        } else {
-          currentVideo = null;
-          currentIdentity = '';
-          blockedIdentity = '';
-          lastColor = null;
-          lastRect = null;
-          lastShadow = '';
-          backgroundCanvas.style.opacity = '0';
-          backgroundFallback.style.opacity = '0';
-          glow.style.opacity = '0';
-          coverEntries.forEach((entry) => {
-            if (entry.surface) entry.surface.style.opacity = '0';
-            if (entry.videoShadow) entry.videoShadow.style.opacity = '0';
+        }
+        if (now - lastLayout >= layoutInterval) {
+          safeStep('select-video', () => {
+            const detailRoute = isVideoDetailRouteForCurrentPage();
+            const shouldSelectVideo = forceVideoReselect || !currentVideo || !currentVideo.isConnected || (detailRoute && !isVideoElementRenderable(currentVideo)) || now - lastVideoSelectionScanAt >= 300;
+            const candidateVideo = shouldSelectVideo ? activeVideo() : currentVideo;
+            if (shouldSelectVideo) lastVideoSelectionScanAt = now;
+            if (candidateVideo) {
+              const previousVideo = currentVideo;
+              const identity = identityFor(candidateVideo);
+              if (identity !== currentIdentity || previousVideo !== candidateVideo) {
+                currentIdentity = identity;
+                blockedIdentity = '';
+                backgroundBlockedIdentity = '';
+                backgroundRetryAt = 0;
+                lastColor = null;
+                lastScan = 0;
+                lastCanvasError = '';
+                lastBackgroundError = '';
+                lastDrawnIdentity = '';
+                lastDrawnTime = -1;
+                lastBackgroundFrame = 0;
+                backgroundFrameSequence = 0;
+                lastCoverFrameDrawn = -1;
+                lastPhotoSource = '';
+                lastPhotoDrawAt = 0;
+                backgroundCanvas.style.opacity = '0';
+                backgroundFallback.style.opacity = '0';
+                if (shadowVisible) { backgroundShadow.style.opacity = '0'; shadowVisible = false; }
+                lastShadowRect = null;
+                // Reset every cached frame when the media element or its post identity changes.
+                coverEntries.forEach((entry) => { entry.hasDrawn = false; entry.lastSourceFrame = -1; entry.lastRectKey = ''; if (entry.surface) entry.surface.style.opacity = '0'; if (entry.canvas) entry.canvas.style.opacity = '0'; if (entry.fallback) entry.fallback.style.opacity = '0'; });
+                lastCoverScan = 0;
+                scheduleCommentsRefresh(60);
+              }
+              currentVideo = candidateVideo;
+              lastObservedVideoTime = Number(candidateVideo.currentTime) || 0;
+              observeCurrentVideo(candidateVideo);
+              forceVideoReselect = false;
+              lastVideoCandidateAt = now;
+              lastNoVideoAt = 0;
+            } else if (!forceVideoReselect && currentVideo && currentVideo.isConnected &&
+                       ((isVideoDetailRouteForCurrentPage() && isVideoElementRenderable(currentVideo)) ||
+                        (currentVideo.videoWidth > 0 && currentVideo.videoHeight > 0 &&
+                         (currentVideo.paused || currentVideo.ended || now - lastVideoCandidateAt < 15000)))) {
+              // Keep the selected element during short decoder stalls (readyState 1).
+            } else {
+              currentVideo = null;
+              lastObservedVideoTime = 0;
+              observeCurrentVideo(null);
+              currentIdentity = '';
+              blockedIdentity = '';
+              lastColor = null;
+              lastRect = null; lastShadowRect = null;
+              if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
+              backgroundShadow.style.opacity = '0'; shadowVisible = false;
+              if (!isPhotoDetailRoute()) {
+                backgroundCanvas.style.opacity = '0';
+                backgroundFallback.style.opacity = '0';
+                coverEntries.forEach((entry) => { if (entry.surface) entry.surface.style.opacity = '0'; });
+              }
+              if (!lastNoVideoAt) lastNoVideoAt = now;
+              forceVideoReselect = false;
+            }
+            updateVideoShadow(currentVideo);
+            lastLayout = now;
           });
         }
-        updateLayout(currentVideo);
-        updateVideoShadow(currentVideo);
-        lastLayout = now;
-      }
-      drawBackground(currentVideo, now);
-      drawCoverCanvases(currentVideo, now);
-      if (now - lastCoverScan >= 1200) {
-        if (currentVideo) scanAndCoverTikTokUnderlay(currentVideo);
-        scanAndCoverCommentsPanel(currentVideo);
-        scanAndCoverCommentItems();
-        scanAndStyleVideoControls();
-        if (currentVideo) updateVideoShadow(currentVideo);
-        lastCoverScan = now;
-      }
-      const interval = Math.max(250, Number(config.analysis_interval) || 500);
-      if (currentVideo && now - lastScan >= interval) {
-        lastScan = now;
-        if (config.color_mode === 'fixed') { lastColor = fallbackColor(); report('fixed'); }
-        else {
-          const sampled = sampleVideo(currentVideo, currentIdentity);
-          if (sampled) {
-            const speed = Math.max(0.25, Math.min(2.5, Number(config.animation_speed) || 1));
-            lastColor = mixColor(lastColor, sampled, Math.min(0.8, 0.22 * speed)); report('active');
-          } else if (blockedIdentity === currentIdentity || !sampleContext || currentVideo.readyState < 2) {
-            if (!lastColor) lastColor = fallbackColor();
-            report('fallback');
-          }
+        safeStep('draw-background', () => drawBackground(currentVideo, now));
+        safeStep('draw-covers', () => drawCoverCanvases(currentVideo, now));
+        if (now - lastCoverScan >= 4000) {
+          lastCoverScan = now;
+          if (currentVideo) safeStep('cover-scan', () => scanAndCoverTikTokUnderlay(currentVideo));
         }
-        if (lastColor) { updateColorEffects(lastColor); updateCoverFallbacks(); }
+        if (now - lastImageScanAt >= 550) {
+          lastImageScanAt = now;
+          safeStep('image-glow-scan', scanAndApplyImageGlows);
+        }
+        if (config.comments_enabled && now - lastCommentsPanelScanAt >= COMMENTS_PANEL_SCAN_INTERVAL_MS) {
+          safeStep('comments-scan', () => {
+            scanAndCoverCommentsPanel(currentVideo);
+            if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected && now - lastCommentsListScanAt >= COMMENTS_LIST_SCAN_INTERVAL_MS) {
+              scanAndCoverCommentItems();
+            }
+          });
+        }
+        safeStep('sample-color', () => {
+          const interval = Math.max(250, Number(config.analysis_interval) || 500);
+          if (currentVideo && now - lastScan >= interval) {
+            lastScan = now;
+            const sampled = sampleVideo(currentVideo, currentIdentity);
+            if (sampled) {
+              const speed = Math.max(0.25, Math.min(2.5, Number(config.animation_speed) || 1));
+              lastColor = mixColor(lastColor, sampled, Math.min(0.8, 0.22 * speed)); report('active');
+            } else if (blockedIdentity === currentIdentity || !sampleContext || currentVideo.readyState < 2) {
+              if (!lastColor) lastColor = fallbackColor();
+              report('fallback');
+            }
+            if (lastColor) updateCoverFallbacks();
+          }
+        });
+        if (!currentVideo) report(lastImageGlowCount > 0 ? 'active' : 'waiting');
       }
-      if (!currentVideo) report('waiting');
+    } catch (error) {
+      tickErrorCount += 1;
+      try { console.debug('[Ambient Light] tick:', error); } catch (_) {}
+    } finally {
+      // The loop must never die because of one failed frame.
+      scheduleTick();
     }
-    scheduleTick();
   }
 
   function refresh() {
+    // TikTok may reuse the detail-page DOM while swapping videos on next/previous
+    // and browser back/forward. Invalidate the retained source and force a fresh scan.
+    forceVideoReselect = true;
+    currentHref = window.location.href;
+    detailRouteCache = null;
+    if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
+    observeCurrentVideo(null);
+    backgroundShadow.style.opacity = '0'; shadowVisible = false;
+    currentVideo = null;
+    currentIdentity = '';
+    cachedDetailVideo = null;
+    lastColor = null;
+    lastDrawnIdentity = '';
+    lastDrawnTime = -1;
+    lastBackgroundFrame = 0;
+    lastPhotoSource = '';
+    lastPhotoDrawAt = 0;
+    backgroundFrameSequence = 0;
+    lastRect = null;
+    lastShadowRect = null;
+    lastImageScanAt = 0;
+    if (shadowVisible) { backgroundShadow.style.opacity = '0'; shadowVisible = false; }
+    backgroundCanvas.style.opacity = '0';
+    backgroundFallback.style.opacity = '0';
     lastTickAt = 0;
-    currentIdentity = ''; blockedIdentity = ''; lastColor = null; lastRect = null;
-    lastShadow = ''; lastScan = 0; lastBackgroundFrame = 0; lastCanvasError = ''; lastBackgroundError = '';
+    lastLayout = 0;
+    lastVideoSelectionScanAt = 0;
+    lastScan = 0;
     lastCoverScan = 0;
     lastCoverFrameDrawn = -1;
     lastCoverLayoutDrawAt = 0;
-    openSearchRootsDiscoveredAt = 0;
-    coverEntries.forEach((entry) => { entry.lastSourceFrame = -1; entry.lastRectKey = ''; });
-    backgroundCanvas.style.opacity = '0';
+    paintedRectCache = null;
+    coverEntries.forEach((entry) => {
+      entry.lastSourceFrame = -1;
+      entry.lastRectKey = '';
+      if (entry.surface) entry.surface.style.opacity = '0';
+    });
+    scheduleTick();
   }
-  function update(next) {
-    const previousControlSettings = [config.hide_video_arrow_backgrounds_v2, config.hide_more_icon_background_v2];
+  function update(next, nextThemeColor) {
     const previousFps = targetFpsValue();
+    const previousComments = config.comments_enabled;
+    const previousDimming = config.dimming_mode + ':' + config.background_dimming + ':' + config.backdrop_dimming + ':' + config.comments_dimming + ':' + config.theme_dimming_color;
     Object.assign(config, next || {});
-    config.fps = Math.min(60, Math.max(1, Number(config.fps) || 8));
+    config.shadows_enabled = config.shadows_enabled === true;
+    config.video_shadow_enabled = config.video_shadow_enabled === true;
+    config.backdrop_shadow_enabled = config.backdrop_shadow_enabled === true;
+    config.shadow_opacity = Math.max(0, Math.min(100, Number(config.shadow_opacity) || 0));
+    config.shadow_blur = Math.max(0, Math.min(120, Number(config.shadow_blur) || 0));
+    if (typeof nextThemeColor === 'string' && nextThemeColor) config.theme_dimming_color = nextThemeColor;
+    config.fps = Math.min(60, Math.max(1, Number(config.fps) || 20));
+    ['background_dimming', 'backdrop_dimming', 'comments_dimming'].forEach((key) => { config[key] = Math.max(0, Math.min(80, Number(config[key]) || 0)); });
+    config.dimming_mode = ['off', 'black', 'theme'].includes(config.dimming_mode) ? config.dimming_mode : 'off';
     if (targetFpsValue() !== previousFps) {
       if (frameTimerId) { window.clearTimeout(frameTimerId); frameTimerId = 0; }
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       lastTickAt = 0;
       scheduleTick();
     }
-    if (previousControlSettings[0] !== config.hide_video_arrow_backgrounds_v2 || previousControlSettings[1] !== config.hide_more_icon_background_v2) scanAndStyleVideoControls();
     styleBackground();
     coverEntries.forEach((entry) => { entry.lastSourceFrame = -1; entry.lastRectKey = ''; });
-    if (config.comments_enabled === false) {
+    const nextDimming = config.dimming_mode + ':' + config.background_dimming + ':' + config.backdrop_dimming + ':' + config.comments_dimming + ':' + config.theme_dimming_color;
+    if (nextDimming !== previousDimming) { lastBackgroundFrame = 0; lastCoverFrameDrawn = -1; lastPhotoDrawAt = 0; lastLayout = 0; }
+    if (previousComments === config.comments_enabled && config.enabled !== false) {
+      // Only visual parameters changed: no DOM re-scan needed, the next tick redraws.
+    } else if (config.comments_enabled === false) {
       removeCoverKind('comments-panel');
       removeCoverKind('comments-transition-layer');
       removeCoverKind('comments-content-layer');
@@ -2313,12 +3077,17 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       restoreCommentBackdropOverrides(new Set());
       disconnectCommentsMutationObserver();
       lastCommentsPanelRoot = null;
-    } else { scanAndCoverCommentsPanel(currentVideo); scanAndCoverCommentItems(); }
-    scanAndStyleVideoControls();
+    } else {
+      scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
+      if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
+    }
+    lastShadowRect = null;
+    lastImageScanAt = 0;
+    scanAndApplyImageGlows();
     updateVideoShadow(currentVideo);
-    if (config.color_mode === 'fixed') { lastColor = fallbackColor(); updateColorEffects(lastColor); updateCoverFallbacks(); report('fixed'); }
-    else if (lastColor && currentVideo && blockedIdentity !== currentIdentity) { lastShadow = ''; updateColorEffects(lastColor); updateCoverFallbacks(); }
-    else if (blockedIdentity === currentIdentity && currentIdentity) { lastColor = fallbackColor(); lastShadow = ''; updateColorEffects(lastColor); updateCoverFallbacks(); report('fallback'); }
+    if (nextDimming !== previousDimming) scheduleCommentsRefresh(60);
+    if (lastColor && currentVideo && blockedIdentity !== currentIdentity) { updateCoverFallbacks(); }
+    else if (blockedIdentity === currentIdentity && currentIdentity) { lastColor = fallbackColor(); updateCoverFallbacks(); report('fallback'); }
     if (config.enabled === false) stop();
   }
   function stop() {
@@ -2326,16 +3095,36 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     stopped = true;
     if (rafId) cancelAnimationFrame(rafId);
     if (frameTimerId) window.clearTimeout(frameTimerId);
+    window.removeEventListener('scroll', markLayoutDirty, true);
+    window.removeEventListener('scrollend', handleScrollEnd, true);
+    window.removeEventListener('wheel', handleWheel, true);
+    document.removeEventListener('click', handleCommentsInteraction, true);
+    document.removeEventListener('transitionend', handleCommentsTransition, true);
+    document.removeEventListener('animationend', handleCommentsTransition, true);
+    if (commentsRefreshTimeout) { window.clearTimeout(commentsRefreshTimeout); commentsRefreshTimeout = 0; }
+    if (videoDomObserver) { videoDomObserver.disconnect(); videoDomObserver = null; }
+    observeCurrentVideo(null);
+    window.removeEventListener('resize', markLayoutDirty);
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener('scroll', markLayoutDirty);
+      window.visualViewport.removeEventListener('resize', markLayoutDirty);
+    }
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('popstate', handleHistoryNavigation);
+    window.removeEventListener('hashchange', handleHistoryNavigation);
+    window.removeEventListener('pageshow', handleHistoryNavigation);
+    if (watchdogId) { window.clearInterval(watchdogId); watchdogId = 0; }
     disconnectCommentsMutationObserver();
     lastCommentsPanelRoot = null;
     restoreCoverHosts();
     restoreUnusedCommentPaintOverrides(new Set());
     restoreCommentBackdropOverrides(new Set());
     activeCommentPaintHosts = new Set();
-    restoreUnusedControlOverrides(arrowControlPaintOverrides, new Set(), 'data-octo-ambient-arrow-clear');
-    restoreUnusedControlOverrides(moreControlPaintOverrides, new Set(), 'data-octo-ambient-more-clear');
     restoreShadowPseudoStyles();
+    restoreAllImageGlows();
+    if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
     if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
+    if (backgroundShadow && backgroundShadow.parentNode) backgroundShadow.parentNode.removeChild(backgroundShadow);
     if (uiRoot && uiRootOriginal) {
       if (uiRootOriginal.position) uiRoot.style.setProperty('position', uiRootOriginal.position, uiRootOriginal.positionPriority);
       else uiRoot.style.removeProperty('position');
@@ -2345,7 +3134,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     try { sampleCanvas.width = 1; sampleCanvas.height = 1; backgroundCanvas.width = 1; backgroundCanvas.height = 1; } catch (_) {}
     if (globalThis.__octoAmbientLightController === controller) globalThis.__octoAmbientLightController = null;
   }
-  const controller = { __octoAmbientLightBuild: '1.0.0', update: update, stop: stop, refresh: refresh };
+  const controller = { __octoAmbientLightBuild: '1.0.1-fix10-unified-shadows-theme-dimming', update: update, stop: stop, refresh: refresh };
   globalThis.__octoAmbientLightController = controller;
   styleBackground();
   if (!config.enabled) { stop(); return { ok: true, enabled: false }; }
@@ -2353,30 +3142,33 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   return { ok: true, enabled: true };
 })()`;
 
+const PAGE_NAVIGATE_CODE = String.raw`return (() => {
+  const controller = globalThis.__octoAmbientLightController;
+  if (!controller || controller.__octoAmbientLightBuild !== '1.0.1-fix10-unified-shadows-theme-dimming') return false;
+  if (typeof controller.refresh === 'function') controller.refresh();
+  return true;
+})()`;
+
 const PAGE_STOP_CODE = String.raw`return (() => {
   const controller = globalThis.__octoAmbientLightController;
   if (controller && typeof controller.stop === 'function') controller.stop();
   const layer = document.getElementById('octo-ambient-light-layer');
   if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
+  const backgroundShadow = document.getElementById('octo-ambient-light-background-shadow');
+  if (backgroundShadow && backgroundShadow.parentNode) backgroundShadow.parentNode.removeChild(backgroundShadow);
+  document.querySelectorAll('img[data-octo-ambient-image-glow="1"]').forEach((image) => { image.style.removeProperty('filter'); image.style.removeProperty('transition'); image.removeAttribute('data-octo-ambient-image-glow'); });
+  const staleShadowOverlay = document.getElementById('octo-ambient-light-shadow-overlay');
+  if (staleShadowOverlay && staleShadowOverlay.parentNode) staleShadowOverlay.parentNode.removeChild(staleShadowOverlay);
   return true;
 })()`;
 
 async function applyPageSettings() {
   if (!active || !pageReady) return;
   try {
-    if (!currentSettings.enabled) {
-      await octo.page.run(PAGE_STOP_CODE);
-      if (pageCssInstalled) {
-        await octo.page.removeCSS(STYLE_ID).catch(() => {});
-        pageCssInstalled = false;
-      }
-      await setPanelStatus('Выключено');
-      return;
-    }
-    await ensurePageCss();
-    const result = await octo.page.run(PAGE_APPLY_CODE, { settings: currentSettings });
+      await ensurePageCss();
+    const result = await octo.page.run(PAGE_APPLY_CODE, { settings: currentSettings, themeColor: currentThemeColor });
     if (result && result.ok) {
-      await setPanelStatus(currentSettings.color_mode === 'fixed' ? 'Фиксированный цвет' : 'Поиск видеоплеера');
+      await setPanelStatus('Поиск видеоплеера');
     }
   } catch (error) {
     octo.log('[Ambient Light] Ошибка применения эффекта:', error);
@@ -2416,12 +3208,11 @@ async function handlePanelMessage(event) {
   if (!(key in DEFAULTS)) return;
 
   let value = data.value;
-  if (key === 'enabled' || key === 'comments_enabled' || key === 'hide_video_arrow_backgrounds_v2' || key === 'hide_more_icon_background_v2') {
+  if (key === 'comments_enabled' || key === 'shadows_enabled' ||
+      key === 'video_shadow_enabled' || key === 'backdrop_shadow_enabled') {
     value = Boolean(value);
-  } else if (key === 'color_mode') {
-    value = value === 'fixed' ? 'fixed' : 'auto';
-  } else if (key === 'fixed_color') {
-    if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) return;
+  } else if (key === 'dimming_mode') {
+    value = ['off', 'black', 'theme'].includes(value) ? value : 'off';
   } else if (key in NUMERIC_RANGES) {
     const range = NUMERIC_RANGES[key];
     value = clamp(value, range[0], range[1]);
@@ -2429,7 +3220,7 @@ async function handlePanelMessage(event) {
   try {
     await octo.settings.set(key, value);
     currentSettings[key] = value;
-    await applyPageSettings();
+    requestApply();
     await sendPanelState();
   } catch (error) {
     octo.log('[Ambient Light] Ошибка сохранения настройки ' + key + ':', error);
@@ -2441,6 +3232,9 @@ async function activate() {
   active = true;
   readSettings();
   try {
+    await migrateFpsDefault();
+    readSettings();
+    await refreshThemeColor();
     try {
       const appState = await octo.app.getState();
       pageReady = Boolean(appState && typeof appState.pageUrl === 'string' && appState.pageUrl.includes('tiktok.com'));
@@ -2467,10 +3261,13 @@ async function activate() {
         void setPanelStatus(labels[payload && payload.status] || 'Ambient Light работает');
       });
       offVideoChange = octo.page.onVideoChange(() => {
-        if (!active || !currentSettings.enabled || !pageReady) return;
-        octo.page.run(
-          `const controller = globalThis.__octoAmbientLightController; if (controller && typeof controller.refresh === 'function') controller.refresh(); return true;`,
-        ).catch((error) => octo.log('[Ambient Light] Не удалось обновить видео:', error));
+        if (!active || !pageReady) return;
+        onPageNavigated();
+      });
+      offThemeChange = octo.onThemeChange((theme) => {
+        currentThemeColor = extractThemeColor(theme);
+        requestApply(0);
+        void sendPanelState();
       });
     } catch (error) {
       octo.log('[Ambient Light] События видеоплеера недоступны:', error);
@@ -2500,6 +3297,8 @@ async function deactivate() {
   if (!active) return;
   active = false;
   pageReady = false;
+  if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+  if (navigateTimer) { clearTimeout(navigateTimer); navigateTimer = null; }
   try {
     await octo.page.run(PAGE_STOP_CODE).catch(() => {});
     await octo.page.removeCSS(STYLE_ID).catch(() => {});
@@ -2509,26 +3308,58 @@ async function deactivate() {
   if (offWindowClose) offWindowClose();
   if (offPageMessage) offPageMessage();
   if (offVideoChange) offVideoChange();
-  offWindowMessage = offWindowClose = offPageMessage = offVideoChange = null;
+  if (offThemeChange) offThemeChange();
+  offWindowMessage = offWindowClose = offPageMessage = offVideoChange = offThemeChange = null;
   await octo.commands.remove(COMMAND_ID).catch(() => {});
   await octo.ui.removePanelRow(ROW_ID).catch(() => {});
   await octo.ui.window.close(WINDOW_ID).catch(() => {});
 }
 
+// Full page load: the page lost our CSS and controller, install everything again.
 function onPageReady() {
   pageReady = true;
   pageCssInstalled = false;
-  void applyPageSettings();
+  requestApply(0);
+}
+
+// SPA navigation (back/forward, next/previous video): CSS and controller survive,
+// so only ask the controller to re-select the player. Coalesced to avoid piling up
+// page.run calls (and the 30 setCSS/min limit) while the user pages quickly.
+let navigateTimer = null;
+let navigateBusy = false;
+function onPageNavigated() {
+  pageReady = true;
+  if (!active) return;
+  if (navigateTimer) clearTimeout(navigateTimer);
+  navigateTimer = setTimeout(async () => {
+    navigateTimer = null;
+    if (navigateBusy) { onPageNavigated(); return; }
+    navigateBusy = true;
+    try {
+      const alive = await octo.page.run(PAGE_NAVIGATE_CODE);
+      if (!alive) await applyPageSettings();
+    } catch (error) {
+      octo.log('[Ambient Light] Не удалось обновить после перехода:', error);
+    } finally {
+      navigateBusy = false;
+    }
+  }, 150);
+}
+
+let applyTimer = null;
+function requestApply(delay = 90) {
+  if (applyTimer) clearTimeout(applyTimer);
+  applyTimer = setTimeout(() => { applyTimer = null; void applyPageSettings(); }, delay);
 }
 
 function onSettingsChanged(values) {
   currentSettings = normalizeSettings(values);
-  void applyPageSettings();
+  requestApply();
   void sendPanelState();
 }
 
 offActivate = octo.onActivate(activate);
 offDeactivate = octo.onDeactivate(deactivate);
 offPageReady = octo.onPageReady(onPageReady);
-offPageNavigate = octo.onPageNavigate(onPageReady);
+offPageNavigate = octo.onPageNavigate(onPageNavigated);
 offSettingsChange = octo.onSettingsChange(onSettingsChanged);
