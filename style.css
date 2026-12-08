@@ -259,26 +259,31 @@
 }
 
 
-/* Remove only the painted bottom control strips measured on the video detail and LIVE pages. */
-[class*="DivVideoControlBottom"],
-[class*="DivPlayerControls"] {
-  background: transparent !important;
-  background-color: transparent !important;
-  background-image: none !important;
-  border-top-color: transparent !important;
-  box-shadow: none !important;
-}
-[class*="DivVideoControlBottom"]::before,
-[class*="DivVideoControlBottom"]::after,
-[class*="DivPlayerControls"]::before,
-[class*="DivPlayerControls"]::after {
+/*
+ * Playback strips are neutralized only after the page controller marks a node
+ * whose geometry overlaps the active player edge. This avoids changing other
+ * TikTok controls or navigation bars that happen to share similar classes.
+ */
+[data-octo-ambient-viewer-strip="1"] {
   background: transparent !important;
   background-color: transparent !important;
   background-image: none !important;
   border-color: transparent !important;
+  outline-color: transparent !important;
   box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
-
+[data-octo-ambient-viewer-strip="1"]::before,
+[data-octo-ambient-viewer-strip="1"]::after {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: transparent !important;
+  outline-color: transparent !important;
+  box-shadow: none !important;
+  filter: none !important;
+}
 
 /* Keep Explore category tabs, but remove their opaque dark square backdrop. */
 #main-content-explore_page [class*="DivCategoryListWrapper"] {

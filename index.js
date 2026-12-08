@@ -163,9 +163,9 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   const incoming = args && args.settings ? args.settings : {};
   const incomingThemeColor = args && typeof args.themeColor === 'string' ? args.themeColor : '#8d7cff';
   const existing = globalThis.__octoAmbientLightController;
-  if (existing && existing.__octoAmbientLightBuild === '1.0.1-fix12-shadow-root-layer') {
+  if (existing && existing.__octoAmbientLightBuild === '1.0.2-performance-optimized-20261208') {
     existing.update(incoming, incomingThemeColor);
-    return { ok: true, updated: true, controllerBuild: '1.0.1-fix12-shadow-root-layer' };
+    return { ok: true, updated: true, controllerBuild: '1.0.2-performance-optimized-20261208' };
   }
   // A page controller survives plugin-file updates while TikTok stays open.
   // Never keep an older closure: stop it cleanly and install this build.
@@ -226,10 +226,20 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   let backgroundRetryAt = 0;
   let frameCount = 0;
   let lastImageScanAt = 0;
+  let lastPlayerStripScanAt = 0;
+  let lastLayerHostCheckAt = 0;
+  let ambientImageCache = [];
+  let ambientImageCacheAt = 0;
+  let ambientImageCacheRoute = '';
+  let ambientImageCacheViewport = '';
+  let ambientImageCacheDirty = true;
+  const AMBIENT_IMAGE_SCAN_INTERVAL_MS = 900;
+  const playerStripMarkerValues = new Map();
   let lastImageGlowCount = 0;
   let lastPhotoSource = '';
   let lastPhotoDrawAt = 0;
   let commentsRefreshTimeout = 0;
+  let commentsScrollRefreshTimeout = 0;
   let lastObservedVideoTime = 0;
   let shadowedVideo = null;
   const imageGlowEntries = new Map();
@@ -332,47 +342,56 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   let commentObservedRoot = null;
   let commentObservedRoots = new Set();
   let commentShadowRootsDirty = true;
-  let commentMutationRaf = 0;
-  let commentMutationCount = 0;
-  let lastCommentMutationAt = 0;
-  let commentMutationRescanCount = 0;
-  let lastCommentMutationRescanAt = 0;
+  let commentScopedRootsDirty = true;
   let commentScopedRootsCache = new WeakMap();
-  let commentScopedElementsScanned = 0;
   let openSearchRoots = [document];
+  // Retain only nodes which could plausibly be a navigation/comments edge panel.
+  // Keeping every node from querySelectorAll('*') made the geometry fallback scan
+  // thousands of irrelevant elements on every comments refresh.
   let openSearchElements = [];
   let openSearchRootsDiscoveredAt = 0;
+  const OPEN_EDGE_CANDIDATE_SELECTOR = [
+    'nav', 'aside', '[role="navigation"]', '[role="complementary"]', '[role="dialog"]',
+    '[data-e2e*="comment" i]', '[data-e2e*="sidebar" i]', '[data-e2e*="navigation" i]',
+    '[class*="comment" i]', '[class*="sidebar" i]', '[class*="sidenav" i]',
+    '[class*="navigation" i]', '[class*="drawer" i]', '[class*="panel" i]'
+  ].join(',');
   const shadowPseudoStyleNodes = new Map();
   let edgeSearchDiagnostics = { comments: null };
   const COMMENT_PANEL_GRACE_MS = 650;
-  const COMMENT_MUTATION_MIN_INTERVAL_MS = 140;
-  const COMMENTS_PANEL_SCAN_INTERVAL_MS = 700;
-  const COMMENTS_LIST_SCAN_INTERVAL_MS = 900;
+  const COMMENTS_PANEL_SCAN_INTERVAL_MS = 1100;
+  const COMMENTS_LIST_SCAN_INTERVAL_MS = 1500;
 
   function refreshOpenSearchRoots(force = false) {
     const now = performance.now();
     const staleRoot = openSearchRoots.some((root) => root !== document && (!root.host || !root.host.isConnected));
-    if (!force && !staleRoot && openSearchRootsDiscoveredAt && now - openSearchRootsDiscoveredAt < 30000) return;
+    if (!force && !staleRoot && openSearchRootsDiscoveredAt && now - openSearchRootsDiscoveredAt < 45000) return;
     const roots = [document];
     const seenRoots = new Set(roots);
-    const elements = [];
+    const candidates = [];
     let cursor = 0;
-    while (cursor < roots.length && elements.length < 14000) {
+    let inspected = 0;
+    while (cursor < roots.length && inspected < 16000) {
       const current = roots[cursor++];
-      let nodes = [];
-      try { nodes = Array.from(current.querySelectorAll('*')); } catch (_) {}
-      for (const element of nodes) {
-        elements.push(element);
+      let nodes;
+      try { nodes = current.querySelectorAll('*'); } catch (_) { continue; }
+      // Iterate the live NodeList directly: don't allocate and retain a second
+      // array containing the entire TikTok DOM.
+      for (let i = 0; i < nodes.length && inspected < 16000; i += 1) {
+        const element = nodes[i];
+        inspected += 1;
         const shadow = element.shadowRoot;
         if (shadow && shadow.mode === 'open' && !seenRoots.has(shadow)) {
           seenRoots.add(shadow);
           roots.push(shadow);
         }
-        if (elements.length >= 14000) break;
+        if (candidates.length < 2400) {
+          try { if (element.matches(OPEN_EDGE_CANDIDATE_SELECTOR)) candidates.push(element); } catch (_) {}
+        }
       }
     }
     openSearchRoots = roots;
-    openSearchElements = elements;
+    openSearchElements = candidates;
     openSearchRootsDiscoveredAt = now;
   }
   function queryAllOpenRoots(selector, limit = 2600) {
@@ -391,22 +410,23 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   function queryWithinOpenRoots(scope, selector, limit = 1800) {
     if (!scope || !scope.isConnected || typeof scope.querySelectorAll !== 'function') return [];
     let roots = commentScopedRootsCache.get(scope);
-    if (!roots) {
+    if (!roots || commentScopedRootsDirty) {
       roots = [scope];
       const seenRoots = new Set(roots);
       let cursor = 0;
-      while (cursor < roots.length && commentScopedElementsScanned < 3000) {
+      let inspected = 0;
+      while (cursor < roots.length && inspected < 3600) {
         const root = roots[cursor++];
-        let all = [];
-        try { all = Array.from(root.querySelectorAll('*')); } catch (_) {}
-        commentScopedElementsScanned += all.length;
-        for (const element of all) {
+        let all;
+        try { all = root.querySelectorAll('*'); } catch (_) { all = []; }
+        for (let i = 0; i < all.length && inspected < 3600; i += 1) {
+          const element = all[i];
+          inspected += 1;
           const shadow = element.shadowRoot;
           if (shadow && shadow.mode === 'open' && !seenRoots.has(shadow)) {
             seenRoots.add(shadow);
             roots.push(shadow);
           }
-          if (commentScopedElementsScanned >= 3000) break;
         }
         const ownShadow = root.shadowRoot;
         if (ownShadow && ownShadow.mode === 'open' && !seenRoots.has(ownShadow)) {
@@ -415,13 +435,14 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         }
       }
       commentScopedRootsCache.set(scope, roots);
+      commentScopedRootsDirty = false;
     }
     const found = new Set();
     for (const root of roots) {
-      let nodes = [];
-      try { nodes = Array.from(root.querySelectorAll(selector)); } catch (_) {}
-      for (const element of nodes) {
-        found.add(element);
+      let nodes;
+      try { nodes = root.querySelectorAll(selector); } catch (_) { nodes = []; }
+      for (let i = 0; i < nodes.length; i += 1) {
+        found.add(nodes[i]);
         if (found.size >= limit) return Array.from(found);
       }
     }
@@ -463,10 +484,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   function findEdgePanelCandidate(side) {
     refreshOpenSearchRoots();
     const vw = window.innerWidth, vh = window.innerHeight;
-    const yFractions = [0.10, 0.26, 0.42, 0.58, 0.74, 0.90];
-    const xOffsets = side === 'left'
-      ? [2, 12, 28, 52, 84, 124, 184, 260]
-      : [2, 12, 28, 52, 84, 124, 184, 260];
+    // 30 spatial samples retain broad vertical/edge coverage while reducing
+    // repeated elementsFromPoint and ancestor geometry work.
+    const yFractions = [0.12, 0.30, 0.50, 0.70, 0.88];
+    const xOffsets = [2, 16, 40, 88, 152, 224];
     const stats = new Map();
     const samples = [];
     let sampleIndex = 0;
@@ -476,12 +497,12 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         const y = Math.round(vh * yFractions[row]);
         const px = Math.max(0, Math.min(vw - 1, Math.round(x)));
         let stack = [];
-        try { stack = document.elementsFromPoint(px, y).slice(0, 5); } catch (_) {}
+        try { stack = document.elementsFromPoint(px, y).slice(0, 4); } catch (_) {}
         const sample = { index: sampleIndex, row, col, x: px, y, stackCount: stack.length };
         samples.push(sample);
         for (const hit of stack) {
           let node = hit;
-          for (let depth = 0; node && depth < 14; depth += 1, node = parentAcrossOpenRoot(node)) {
+          for (let depth = 0; node && depth < 10; depth += 1, node = parentAcrossOpenRoot(node)) {
             const rect = edgeGeometryMatches(node, side, vw, vh);
             if (!rect) continue;
             let item = stats.get(node);
@@ -865,6 +886,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       '[data-e2e="comment-input"]', '[data-e2e="comment-level-1"]',
       '[data-e2e="comment-like-icon"]', '[data-e2e="comment-list"]',
       '[data-e2e="browse-comment-list"]', '[class*="DivCommentListContainer"]',
+      '[class*="DivCommentObjectWrapper"]', '[class*="DivCommentItemWrapper"]',
+      '[class*="DivVirtualItemContainer"]', '[class*="DivCommentBarContainer"]',
       '[class*="DivCommentContainer"]', '[class*="DivCommentMain"]',
       '[class*="DivCommentFooter"]', '[class*="DivCommentInputWrapper"]'
     ];
@@ -972,7 +995,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     commentObservedRoot = null;
     commentObservedRoots = new Set();
     commentShadowRootsDirty = true;
-    if (commentMutationRaf) { window.clearTimeout(commentMutationRaf); commentMutationRaf = 0; }
+    commentScopedRootsDirty = true;
+    commentScopedRootsCache = new WeakMap();
   }
   function isOwnAmbientMutationNode(node) {
     if (!node || node.nodeType !== 1) return false;
@@ -985,43 +1009,66 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   }
   function scheduleCommentsMutationRescan(records) {
     if (!records || !records.length) return;
+    let panelRelevant = false;
+    let listRelevant = false;
+    let foundOpenShadowRoot = false;
     const hasOpenShadowRoot = (node) => {
       if (!node || node.nodeType !== 1) return false;
       try {
         if (node.shadowRoot && node.shadowRoot.mode === 'open') return true;
-        const descendants = node.querySelectorAll ? node.querySelectorAll('*') : [];
-        for (let i = 0; i < descendants.length && i < 180; i += 1) {
+        if (!node.querySelector) return false;
+        const descendants = node.querySelectorAll('*');
+        for (let i = 0; i < descendants.length && i < 120; i += 1) {
           const shadow = descendants[i].shadowRoot;
           if (shadow && shadow.mode === 'open') return true;
         }
       } catch (_) {}
       return false;
     };
-    const relevant = records.some((record) => {
-      if (isOwnAmbientMutationNode(record.target)) return false;
+    for (const record of records) {
+      if (!record || isOwnAmbientMutationNode(record.target)) continue;
+      const target = record.target;
       if (record.type === 'attributes') {
-        const target = record.target;
-        const signature = ((target && target.id) || '') + ' ' + classString(target) + ' ' +
-          ((target && target.getAttribute && target.getAttribute('data-e2e')) || '') + ' ' +
-          ((target && target.getAttribute && target.getAttribute('role')) || '');
-        return Boolean(target && target.isConnected && /comment|aside|dialog|drawer|panel/i.test(signature));
+        if (isCommentListNode(target)) listRelevant = true;
+        else if (isCommentUiNode(target)) panelRelevant = true;
+      } else if (record.type === 'childList') {
+        if (target && target.nodeType === 1 && isCommentListNode(target)) listRelevant = true;
+        const groups = [record.addedNodes, record.removedNodes];
+        for (const group of groups) {
+          if (!group) continue;
+          for (let i = 0; i < group.length; i += 1) {
+            const node = group[i];
+            if (isOwnAmbientMutationNode(node)) continue;
+            // Check the inserted node's own root cheaply, but avoid walking every
+            // descendant of virtualized rows during high-frequency comment scrolls.
+            if (!foundOpenShadowRoot && node.shadowRoot && node.shadowRoot.mode === 'open') foundOpenShadowRoot = true;
+            const listNode = isCommentListNode(node);
+            if (listNode) {
+              listRelevant = true;
+            } else {
+              if (!foundOpenShadowRoot && hasOpenShadowRoot(node)) foundOpenShadowRoot = true;
+              if (isCommentUiNode(node)) panelRelevant = true;
+            }
+          }
+        }
+        if (!listRelevant && lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected &&
+            isWithinAcrossOpenRoots(lastCommentsPanelRoot, target)) {
+          // Structural changes inside the selected comments pane are usually
+          // virtual-list updates. Keep them on the lightweight list path.
+          listRelevant = true;
+        }
       }
-      const changed = [...Array.from(record.addedNodes || []), ...Array.from(record.removedNodes || [])];
-      const external = changed.filter((node) => !isOwnAmbientMutationNode(node));
-      if (external.some(hasOpenShadowRoot)) commentShadowRootsDirty = true;
-      return external.length > 0;
-    });
-    if (!relevant || commentMutationRaf || stopped || !config.comments_enabled) return;
-    const now = performance.now();
-    const wait = Math.max(40, COMMENT_MUTATION_MIN_INTERVAL_MS - (now - lastCommentMutationRescanAt));
-    commentMutationRaf = window.setTimeout(() => {
-      commentMutationRaf = 0;
-      if (stopped || !config.comments_enabled) return;
-      commentMutationRescanCount += 1;
-      lastCommentMutationRescanAt = performance.now();
-      scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
-      if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
-    }, wait);
+      if (panelRelevant) break;
+    }
+    if (foundOpenShadowRoot) {
+      // A new open root invalidates both the root index and observer attachments.
+      commentShadowRootsDirty = true;
+      commentScopedRootsDirty = true;
+      commentScopedRootsCache = new WeakMap();
+    }
+    if (!panelRelevant && !listRelevant) return;
+    if (panelRelevant) scheduleCommentsRefresh(180);
+    else scheduleCommentsScrollRefresh(120);
   }
   function refreshCommentsMutationObserver(panelCandidates) {
     const roots = Array.from(panelCandidates || []).filter((element) => element && element.isConnected && !element.contains(layer));
@@ -1042,6 +1089,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       if (!commentMutationObserver) {
         commentMutationObserver = new Observer((records) => scheduleCommentsMutationRescan(records));
         commentShadowRootsDirty = true;
+        commentScopedRootsDirty = true;
       }
       commentObservedRoot = root;
       if (!commentShadowRootsDirty) return;
@@ -1172,8 +1220,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     commentsRefreshTimeout = window.setTimeout(() => {
       commentsRefreshTimeout = 0;
       if (stopped || !config.comments_enabled) return;
-      commentScopedRootsCache = new WeakMap();
-      commentScopedElementsScanned = 0;
+      // Keep the discovered panel/shadow-root index while the same DOM panel
+      // remains mounted. A new panel node gets its own WeakMap entry naturally.
       lastCommentsPanelScanAt = 0;
       scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
       if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
@@ -1181,7 +1229,60 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
     }, Math.max(35, Number(delay) || 90));
   }
+  function isCommentUiNode(target) {
+    let node = target && target.nodeType === 3 ? target.parentElement : target;
+    for (let depth = 0; node && depth < 10; depth += 1, node = parentAcrossOpenRoot(node)) {
+      if (node.nodeType !== 1) continue;
+      const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
+        ((node.getAttribute && node.getAttribute('data-e2e')) || '') + ' ' +
+        ((node.getAttribute && node.getAttribute('role')) || '') + ' ' +
+        ((node.getAttribute && node.getAttribute('aria-label')) || '')).toLowerCase();
+      if (/(comment|коммент|reply|discussion|asideonecolumnsidebar|divvirtualitemcontainer|divcommentobjectwrapper|divcommentitemwrapper|divcommentbarcontainer|basecommentcontainer)/i.test(signature)) return true;
+    }
+    return false;
+  }
+  function isCommentListNode(target) {
+    let node = target && target.nodeType === 3 ? target.parentElement : target;
+    for (let depth = 0; node && depth < 12; depth += 1, node = parentAcrossOpenRoot(node)) {
+      if (node.nodeType !== 1) continue;
+      const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
+        ((node.getAttribute && node.getAttribute('data-e2e')) || '')).toLowerCase();
+      if (/(divcommentlistcontainer|commentlistcontainer|divvirtualitemcontainer|divcommentobjectwrapper|divcommentitemwrapper|commentobjectwrapper|commentitemwrapper|divcommentitemcontainer)/i.test(signature)) return true;
+    }
+    return false;
+  }
+
+  function isCommentsScrollTarget(target) {
+    if (!target || target === document || target === document.documentElement || target === document.body || target === window) return false;
+    if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected && isWithinAcrossOpenRoots(lastCommentsPanelRoot, target)) return true;
+    return isCommentUiNode(target);
+  }
+  function scheduleCommentsScrollRefresh(delay) {
+    if (stopped || !config.comments_enabled) return;
+    if (commentsScrollRefreshTimeout) window.clearTimeout(commentsScrollRefreshTimeout);
+    commentsScrollRefreshTimeout = window.setTimeout(() => {
+      commentsScrollRefreshTimeout = 0;
+      if (stopped || !config.comments_enabled) return;
+      // Virtualized comment rows don't change the panel's shadow-root topology.
+      // Preserve the scoped-root cache and scan only the live comment list.
+      if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) {
+        scanAndCoverCommentItems();
+      } else {
+        scanAndCoverCommentsPanel(currentVideo && currentVideo.isConnected ? currentVideo : null);
+        if (lastCommentsPanelRoot && lastCommentsPanelRoot.isConnected) scanAndCoverCommentItems();
+      }
+      lastCoverLayoutDrawAt = 0;
+      if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
+    }, Math.max(80, Number(delay) || 120));
+  }
+  function handleCommentsScroll(event) {
+    if (!isCommentsScrollTarget(event && event.target)) return;
+    // Scrolling/virtualizing comments must refresh the local comment surfaces only;
+    // it must never invalidate the selected video or its already sampled frame.
+    scheduleCommentsScrollRefresh(120);
+  }
   function isCommentRelatedInteraction(target) {
+    if (isCommentUiNode(target)) return true;
     let node = target;
     for (let depth = 0; node && depth < 7; depth += 1, node = parentAcrossOpenRoot(node)) {
       const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
@@ -1228,13 +1329,11 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
 
     commentsAncestorBackdropCount = 0;
     pruneDisconnectedCovers();
-    commentScopedRootsCache = new WeakMap();
-    commentScopedElementsScanned = 0;
     const selectors = [
       'aside', '[role="complementary"]', '[class*="AsideOneColumnSidebar"]',
       '[class*="DivCommentSidebarTransitionWrapper"]', '[class*="BaseCommentContainerStyles"]',
       '[class*="CommentPanel"]', '[class*="comment-panel"]', '[class*="LiveChat"]', '[class*="ChatRoom"]',
-      '[class*="DivCommentListContainer"]', '[class*="DivCommentMain"]'
+      '[class*="DivCommentListContainer"]', '[class*="DivCommentMain"]', '[class*="DivCommentBarContainer"]'
     ];
     const candidates = new Set();
     selectors.forEach((selector) => queryAllOpenRoots(selector).forEach((element) => candidates.add(element)));
@@ -1382,6 +1481,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       '[class*="DivCommentMain"]', '[class*="DivCommentFooter"]',
       '[class*="DivCommentHeader"]', '[class*="DivCommentTitle"]', '[class*="DivCommentCount"]',
       '[class*="DivEnhancedBottomCommentContainer"]', '[class*="DivCommentInputWrapper"]',
+      '[class*="DivCommentObjectWrapper"]', '[class*="DivCommentItemWrapper"]',
       '[class*="DivTextInputContainer"]', '[class*="DivInputAreaContainer"]',
       '[class*="DivDescriptionContentContainer"]', '[class*="DivOverflowContainer"]', '[class*="DivText"]',
       '[data-e2e="comment-input"]', '[data-e2e="comment-text"]'
@@ -1535,7 +1635,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
 
     // Footer/composer backgrounds are independent in some TikTok layouts.
-    const opaqueItemSelectors = ['[class*="DivCommentFooter"]', '[class*="DivCommentInputWrapper"]', '[class*="DivInputAreaContainer"]', '[data-e2e="comment-input"]'];
+    const opaqueItemSelectors = ['[class*="DivCommentFooter"]', '[class*="DivCommentInputWrapper"]', '[class*="DivCommentBarContainer"]', '[class*="DivInputAreaContainer"]', '[data-e2e="comment-input"]'];
     for (const selector of opaqueItemSelectors) {
       try {
         queryWithinOpenRoots(panel, selector, 1000).forEach((element) => {
@@ -1704,7 +1804,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   function isVideoElementRenderable(video) {
     if (!video || !video.isConnected) return false;
     const style = getComputedStyle(video);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01) return false;
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
     const rect = elementRect(video);
     return rect.width >= 40 && rect.height >= 40;
   }
@@ -1766,7 +1866,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       const video = list[i];
       if (!video || !video.isConnected) continue;
       const style = getComputedStyle(video);
-      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.01) continue;
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
       const info = detailVideoCandidateInfo(video);
       if (!info || info.excludedPreview && !info.mainPlayerHint) continue;
       if (!best || info.score > best.score) best = info;
@@ -1903,7 +2003,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
     return parts.join(' ').toLowerCase();
   }
-  function pickAmbientImages() {
+  function scanAmbientImages() {
     const detailPhoto = isPhotoDetailRoute();
     const route = window.location.pathname.toLowerCase();
     const recommendationHeading = Array.from(document.querySelectorAll('h1, h2, h3')).some((heading) => /рекомендац|for you/i.test(heading.textContent || ''));
@@ -1951,6 +2051,22 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       if (selected.length >= (isRecommendationSurface ? 8 : 4)) break;
     }
     return selected;
+  }
+  function pickAmbientImages(force = false) {
+    const now = performance.now();
+    const route = window.location.pathname;
+    const viewport = window.innerWidth + 'x' + window.innerHeight;
+    const cacheStillValid = ambientImageCache.every((item) => item.image && item.image.isConnected &&
+      imageSourceFor(item.image) === item.src);
+    if (!force && !ambientImageCacheDirty && route === ambientImageCacheRoute &&
+        viewport === ambientImageCacheViewport && cacheStillValid &&
+        now - ambientImageCacheAt < AMBIENT_IMAGE_SCAN_INTERVAL_MS) return ambientImageCache;
+    ambientImageCache = scanAmbientImages();
+    ambientImageCacheAt = now;
+    ambientImageCacheRoute = route;
+    ambientImageCacheViewport = viewport;
+    ambientImageCacheDirty = false;
+    return ambientImageCache;
   }
   function findImageGlowHost(image) {
     if (!image || !image.isConnected) return null;
@@ -2656,6 +2772,114 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         hostRect.right >= mediaRect.right - 4 && hostRect.bottom >= mediaRect.bottom - 4) return hostRect;
     return mediaRect;
   }
+  // TikTok/Octo builds can add a thin fixed playback strip above the player.
+  // The supplied older detail-page diagnostics identify div.css-q1quq8 as a
+  // fixed z-index:3000 element; the current homepage dump does not contain it.
+  // Match that known element only when its geometry is actually strip-like,
+  // and also support semantic progress/control-bar class names from later builds.
+  // We clear only the strip's own paint (background, pseudo-elements, border and
+  // shadow), preserving its children and their click/keyboard behaviour.
+  function restorePlayerStripMarkersExcept(keep) {
+    for (const [node, previous] of Array.from(playerStripMarkerValues.entries())) {
+      if (keep && keep.has(node)) continue;
+      try {
+        if (node && node.isConnected) {
+          if (previous == null) node.removeAttribute('data-octo-ambient-viewer-strip');
+          else node.setAttribute('data-octo-ambient-viewer-strip', previous);
+        }
+      } catch (_) {}
+      playerStripMarkerValues.delete(node);
+    }
+  }
+  function markPlayerStrip(node, keep) {
+    if (!node || !node.isConnected) return;
+    if (!playerStripMarkerValues.has(node)) {
+      playerStripMarkerValues.set(node, node.getAttribute('data-octo-ambient-viewer-strip'));
+    }
+    node.setAttribute('data-octo-ambient-viewer-strip', '1');
+    keep.add(node);
+  }
+  function neutralizePlayerControlStrip(video) {
+    if (!video || !video.isConnected) {
+      restorePlayerStripMarkersExcept(new Set());
+      return;
+    }
+    const mediaRect = getPaintedVideoRect(video) || videoSourceRect(video);
+    const playerRect = videoShadowRegion(video) || mediaRect;
+    if (!mediaRect || !playerRect || mediaRect.width < 120 || mediaRect.height < 100) return;
+
+    const selector = [
+      'div.css-q1quq8',
+      '[data-e2e="anchoring-playback-chrome"]',
+      '[data-e2e="anchoring-playback-chrome"] [class*="DivControlsRow"]',
+      '[class*="DivVideoControlBottom"]',
+      '[class*="DivPlayerControls"]',
+      '[class*="DivVideoControlBar"]',
+      '[class*="DivPlayerControlBar"]',
+      '[class*="DivVideoProgress"]',
+      '[class*="DivPlayerProgress"]',
+      '[class*="DivProgressBar"]',
+      '[class*="DivSeekBar"]',
+      '[class*="DivPlaybackBar"]',
+      '[class*="ProgressBar"]',
+      '[class*="progress-bar"]',
+      '[role="progressbar"]',
+      '[data-e2e*="progress"]'
+    ].join(',');
+    let candidates = [];
+    try { candidates = Array.from(document.querySelectorAll(selector)); } catch (_) {}
+    const keep = new Set();
+    const semanticPattern = /(anchoring-playback-chrome|divplaybackchrome|divcontrolsrow|videocontrolbottom|playercontrols|videocontrolbar|playercontrolbar|videoprogress|playerprogress|progressbar|seekbar|playbackbar|progress)/i;
+
+    for (const node of candidates) {
+      if (!node || !node.isConnected || node === video || (node.contains && node.contains(video))) continue;
+      const tag = String(node.tagName || '').toLowerCase();
+      if (!['div', 'span', 'section', 'aside', 'li'].includes(tag)) continue;
+      let rect, computed;
+      try { rect = node.getBoundingClientRect(); computed = getComputedStyle(node); } catch (_) { continue; }
+      if (!rect || computed.display === 'none' || computed.visibility === 'hidden' || Number(computed.opacity) < 0.02) continue;
+
+      const signature = ((node.id || '') + ' ' + classString(node) + ' ' +
+        (node.getAttribute('data-e2e') || '') + ' ' + (node.getAttribute('role') || '')).toLowerCase();
+      const knownFixedStrip = node.matches('div.css-q1quq8') && computed.position === 'fixed' && (parseInt(computed.zIndex, 10) || 0) >= 1000;
+      const playbackChromeStrip = node.matches('[data-e2e="anchoring-playback-chrome"]') ||
+        node.matches('[data-e2e="anchoring-playback-chrome"] [class*="DivControlsRow"]');
+      const semanticStrip = semanticPattern.test(signature);
+      if (!knownFixedStrip && !playbackChromeStrip && !semanticStrip) continue;
+
+      // TikTok's playback chrome is 64px high; its controls row is 52px.
+      // Both are valid targets when they overlap the active player's edge.
+      const maxHeight = (knownFixedStrip || playbackChromeStrip) ? 72 : 44;
+      if (rect.height < 0.8 || rect.height > maxHeight || rect.width < Math.max(120, mediaRect.width * 0.42)) continue;
+      const overlap = Math.max(0, Math.min(rect.right, playerRect.right) - Math.max(rect.left, playerRect.left));
+      if (overlap < Math.max(100, mediaRect.width * 0.45)) continue;
+
+      const nearPlayerTop = rect.top <= playerRect.top + 44 && rect.bottom >= playerRect.top - 10;
+      const nearPlayerBottom = rect.bottom >= playerRect.bottom - 48 && rect.top <= playerRect.bottom + 12;
+      const nearMediaTop = rect.top <= mediaRect.top + 34 && rect.bottom >= mediaRect.top - 8;
+      const nearMediaBottom = rect.bottom >= mediaRect.bottom - 38 && rect.top <= mediaRect.bottom + 12;
+      if (!(nearPlayerTop || nearPlayerBottom || nearMediaTop || nearMediaBottom)) continue;
+
+      markPlayerStrip(node, keep);
+      // Some builds put the coloured track in a thin child instead of the host.
+      // Mark only thin, full-width progress descendants; do not touch controls.
+      let children = [];
+      try { children = Array.from(node.querySelectorAll('[class*="Progress"], [class*="progress"], [class*="Seek"], [class*="seek"], [class*="Track"], [class*="track"]')); } catch (_) {}
+      for (const child of children) {
+        if (!child || !child.isConnected) continue;
+        let childRect;
+        try { childRect = child.getBoundingClientRect(); } catch (_) { continue; }
+        if (childRect.height < 0.8 || childRect.height > 16 || childRect.width < Math.max(100, mediaRect.width * 0.38)) continue;
+        const childOverlap = Math.max(0, Math.min(childRect.right, playerRect.right) - Math.max(childRect.left, playerRect.left));
+        if (childOverlap < Math.max(90, mediaRect.width * 0.4)) continue;
+        const childNearEdge = childRect.top <= playerRect.top + 50 || childRect.bottom >= playerRect.bottom - 50 ||
+          childRect.top <= mediaRect.top + 40 || childRect.bottom >= mediaRect.bottom - 40;
+        if (childNearEdge) markPlayerStrip(child, keep);
+      }
+    }
+    restorePlayerStripMarkersExcept(keep);
+  }
+
   // The video frame and its outer player backing use separate transparent
   // viewport planes. The video plane is anchored to the painted media rectangle;
   // the backing plane follows the selected outer player rectangle. Both remain
@@ -2721,10 +2945,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
   }
   function markLayoutDirty() {
-    lastLayout = 0;
+    // Keep the latest layout marked for the next bounded geometry pass. Resetting
+    // lastLayout on every scroll event made continuous scrolling force a full
+    // computed-style/ancestor walk on every rendered frame.
     lastCoverLayoutDrawAt = 0;
-    // Re-evaluate the player on the next animation frame after any nested
-    // scroll. This covers the detail page's independently scrolling columns.
     if (!rafId && !frameTimerId && document.visibilityState !== 'hidden') scheduleTick();
   }
   function handleVisibilityChange() {
@@ -2804,33 +3028,79 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   }
   function handleVideoDomMutation(records) {
     const now = performance.now();
-    if (now - lastVideoDomMutationAt < 100) return;
-    let relevant = false;
+    let videoRelevant = false;
+    let panelCommentsRelevant = false;
+    let listCommentsRelevant = false;
+    let imagesRelevant = false;
+    let newOpenShadowHost = false;
     for (const record of records || []) {
       const target = record.target;
       if (record.type === 'attributes') {
-        if (target && (target.tagName === 'VIDEO' || target.tagName === 'SOURCE')) { relevant = true; break; }
-        if (target && target.querySelector && target.querySelector('video')) { relevant = true; break; }
+        const attributeName = String(record.attributeName || '').toLowerCase();
+        if (target && (target.tagName === 'VIDEO' || target.tagName === 'SOURCE') &&
+            ['src', 'poster', 'data-video-id', 'data-item-id'].includes(attributeName)) {
+          videoRelevant = true;
+        } else if (target && ['data-video-id', 'data-item-id'].includes(attributeName) &&
+                   target.querySelector && target.querySelector('video, source')) {
+          videoRelevant = true;
+        }
+        if (target && target.tagName === 'IMG' && attributeName === 'src') imagesRelevant = true;
       } else if (record.type === 'childList') {
-        const changed = [...Array.from(record.addedNodes || []), ...Array.from(record.removedNodes || [])];
-        if (changed.some((node) => node && node.nodeType === 1 &&
-          ((node.tagName === 'VIDEO') || (node.tagName === 'SOURCE') ||
-           (node.querySelector && node.querySelector('video, source'))))) { relevant = true; break; }
+        const groups = [record.addedNodes, record.removedNodes];
+        for (const group of groups) {
+          if (!group) continue;
+          for (let i = 0; i < group.length; i += 1) {
+            const node = group[i];
+            if (!node || node.nodeType !== 1 || isOwnAmbientMutationNode(node)) continue;
+            let hasMedia = node.tagName === 'VIDEO' || node.tagName === 'SOURCE';
+            let hasImage = node.tagName === 'IMG';
+            if ((!hasMedia || !hasImage) && node.querySelector) {
+              if (!hasMedia) hasMedia = Boolean(node.querySelector('video, source'));
+              if (!hasImage) hasImage = Boolean(node.querySelector('img'));
+            }
+            if (hasMedia) videoRelevant = true;
+            if (hasImage) imagesRelevant = true;
+            if (!newOpenShadowHost && node.shadowRoot && node.shadowRoot.mode === 'open') newOpenShadowHost = true;
+            if (isCommentListNode(node)) listCommentsRelevant = true;
+            else if (isCommentUiNode(node)) panelCommentsRelevant = true;
+          }
+        }
+        if (isCommentListNode(target)) listCommentsRelevant = true;
+        else if (isCommentUiNode(target)) panelCommentsRelevant = true;
       }
+      if (videoRelevant && imagesRelevant && (panelCommentsRelevant || listCommentsRelevant)) break;
     }
-    if (!relevant) return;
-    lastVideoDomMutationAt = now;
-    invalidateVideoSelection(false);
+    if (newOpenShadowHost) openSearchRootsDiscoveredAt = 0;
+    if (imagesRelevant) {
+      ambientImageCacheDirty = true;
+      lastImageScanAt = 0;
+    }
+    if (panelCommentsRelevant) scheduleCommentsRefresh(180);
+    else if (listCommentsRelevant) scheduleCommentsScrollRefresh(120);
+    if (videoRelevant && now - lastVideoDomMutationAt >= 120) {
+      lastVideoDomMutationAt = now;
+      invalidateVideoSelection(false);
+    }
   }
-  function handleScrollEnd() {
-    // Do not keep the previous element through a completed swipe. Hide its
-    // shadow/frame immediately; the next scan must discover the new active item.
+  function handleScrollEnd(event) {
+    if (isCommentsScrollTarget(event && event.target)) {
+      // Element.scrollend is also dispatched for the independently scrolling
+      // comments column. It is not a feed swipe and must not clear currentVideo.
+      scheduleCommentsRefresh(55);
+      window.setTimeout(() => scheduleCommentsRefresh(70), 190);
+      return;
+    }
+    // A real feed/detail scroll has settled: allow the player selector to switch posts.
     invalidateVideoSelection(true);
     observeCurrentVideo(null);
   }
-  function handleWheel() {
-    // A wheel event can precede the actual scroll transition, so rescore without
-    // clearing the current player until the scroll settles.
+  function handleWheel(event) {
+    if (isCommentsScrollTarget(event && event.target)) {
+      scheduleCommentsScrollRefresh(70);
+      return;
+    }
+    // A wheel event can precede the actual feed transition, so rescore the player
+    // without clearing the current source until the main scroll settles.
     forceVideoReselect = true;
     cachedDetailVideo = null;
     lastVideoSelectionScanAt = 0;
@@ -2840,6 +3110,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
   window.addEventListener('scrollend', handleScrollEnd, { passive: true, capture: true });
   window.addEventListener('wheel', handleWheel, { passive: true, capture: true });
   document.addEventListener('click', handleCommentsInteraction, true);
+  document.addEventListener('scroll', handleCommentsScroll, true);
   document.addEventListener('transitionend', handleCommentsTransition, true);
   document.addEventListener('animationend', handleCommentsTransition, true);
   if (typeof MutationObserver !== 'undefined' && document.documentElement) {
@@ -2923,6 +3194,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     lastCoverLayoutDrawAt = 0;
     lastBackgroundError = '';
     lastImageScanAt = 0;
+    ambientImageCacheDirty = true;
+    ambientImageCacheAt = 0;
     restoreAllImageGlows();
     paintedRectCache = null;
     coverEntries.forEach((entry) => { entry.hasDrawn = false; entry.lastSourceFrame = -1; entry.lastRectKey = ''; if (entry.surface) entry.surface.style.opacity = '0'; });
@@ -2942,13 +3215,19 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
       if (document.visibilityState !== 'hidden') {
         lastTickAt = now;
         frameStamp += 1;
-        safeStep('shadow-host', () => {
-          const liveShadowHost = document.documentElement || document.body;
-          if (backgroundShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(backgroundShadow);
-          if (videoShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(videoShadow);
-          const liveLayerHost = document.body || document.documentElement;
-          if (layer.parentNode !== liveLayerHost) liveLayerHost.insertBefore(layer, liveLayerHost.firstChild);
-        });
+        if (now - lastLayerHostCheckAt >= 1200) {
+          lastLayerHostCheckAt = now;
+          safeStep('shadow-host', () => {
+            const liveShadowHost = document.documentElement || document.body;
+            if (backgroundShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(backgroundShadow);
+            if (videoShadow.parentNode !== liveShadowHost) liveShadowHost.appendChild(videoShadow);
+            const liveLayerHost = document.body || document.documentElement;
+            if (layer.parentNode !== liveLayerHost) {
+              if (liveLayerHost.firstChild) liveLayerHost.insertBefore(layer, liveLayerHost.firstChild);
+              else liveLayerHost.appendChild(layer);
+            }
+          });
+        }
         const nextHref = window.location.href;
         if (nextHref !== currentHref) {
           // TikTok changes tabs and detail pages without a full reload. Drop the
@@ -2957,7 +3236,10 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
           detailRouteCache = null;
           safeStep('route-reset', resetRouteState);
         }
-        const layoutInterval = 1000 / targetFpsValue();
+        // Geometry reads (player ancestors, clipping and computed styles) do not
+        // need to run at the full canvas FPS. Keep the visual frame loop at the
+        // configured rate, but cap the expensive layout pass at 10 Hz.
+        const layoutInterval = Math.max(100, 1000 / targetFpsValue());
         if (currentVideo && currentVideo.isConnected) {
           const currentTime = Number(currentVideo.currentTime) || 0;
           const loopedOrRestarted = lastObservedVideoTime > 0.3 && currentTime < lastObservedVideoTime - 0.6;
@@ -3005,6 +3287,9 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
                 // Reset every cached frame when the media element or its post identity changes.
                 coverEntries.forEach((entry) => { entry.hasDrawn = false; entry.lastSourceFrame = -1; entry.lastRectKey = ''; if (entry.surface) entry.surface.style.opacity = '0'; if (entry.canvas) entry.canvas.style.opacity = '0'; if (entry.fallback) entry.fallback.style.opacity = '0'; });
                 lastCoverScan = 0;
+                lastPlayerStripScanAt = 0;
+                ambientImageCacheDirty = true;
+                lastImageScanAt = 0;
                 scheduleCommentsRefresh(60);
               }
               currentVideo = candidateVideo;
@@ -3042,11 +3327,15 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
         }
         safeStep('draw-background', () => drawBackground(currentVideo, now));
         safeStep('draw-covers', () => drawCoverCanvases(currentVideo, now));
+        if (now - lastPlayerStripScanAt >= 1100) {
+          lastPlayerStripScanAt = now;
+          safeStep('player-strip', () => neutralizePlayerControlStrip(currentVideo));
+        }
         if (now - lastCoverScan >= 4000) {
           lastCoverScan = now;
           if (currentVideo) safeStep('cover-scan', () => scanAndCoverTikTokUnderlay(currentVideo));
         }
-        if (now - lastImageScanAt >= 550) {
+        if (now - lastImageScanAt >= AMBIENT_IMAGE_SCAN_INTERVAL_MS) {
           lastImageScanAt = now;
           safeStep('image-glow-scan', scanAndApplyImageGlows);
         }
@@ -3106,6 +3395,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     lastRect = null;
     lastShadowRect = null;
     lastImageScanAt = 0;
+    ambientImageCacheDirty = true;
+    ambientImageCacheAt = 0;
     if (shadowVisible) { backgroundShadow.style.opacity = '0'; shadowVisible = false; }
     backgroundCanvas.style.opacity = '0';
     backgroundFallback.style.opacity = '0';
@@ -3167,6 +3458,8 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     }
     lastShadowRect = null;
     lastImageScanAt = 0;
+    ambientImageCacheDirty = true;
+    ambientImageCacheAt = 0;
     scanAndApplyImageGlows();
     updateVideoShadow(currentVideo);
     if (nextDimming !== previousDimming) scheduleCommentsRefresh(60);
@@ -3183,9 +3476,11 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     window.removeEventListener('scrollend', handleScrollEnd, true);
     window.removeEventListener('wheel', handleWheel, true);
     document.removeEventListener('click', handleCommentsInteraction, true);
+    document.removeEventListener('scroll', handleCommentsScroll, true);
     document.removeEventListener('transitionend', handleCommentsTransition, true);
     document.removeEventListener('animationend', handleCommentsTransition, true);
     if (commentsRefreshTimeout) { window.clearTimeout(commentsRefreshTimeout); commentsRefreshTimeout = 0; }
+    if (commentsScrollRefreshTimeout) { window.clearTimeout(commentsScrollRefreshTimeout); commentsScrollRefreshTimeout = 0; }
     if (videoDomObserver) { videoDomObserver.disconnect(); videoDomObserver = null; }
     observeCurrentVideo(null);
     window.removeEventListener('resize', markLayoutDirty);
@@ -3205,6 +3500,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     restoreCommentBackdropOverrides(new Set());
     activeCommentPaintHosts = new Set();
     restoreShadowPseudoStyles();
+    restorePlayerStripMarkersExcept(new Set());
     restoreAllImageGlows();
     if (shadowedVideo) restoreVideoShadowFilter(shadowedVideo);
     if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
@@ -3219,7 +3515,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
     try { sampleCanvas.width = 1; sampleCanvas.height = 1; backgroundCanvas.width = 1; backgroundCanvas.height = 1; } catch (_) {}
     if (globalThis.__octoAmbientLightController === controller) globalThis.__octoAmbientLightController = null;
   }
-  const controller = { __octoAmbientLightBuild: '1.0.1-fix12-shadow-root-layer', update: update, stop: stop, refresh: refresh };
+  const controller = { __octoAmbientLightBuild: '1.0.2-performance-optimized-20261208', update: update, stop: stop, refresh: refresh };
   globalThis.__octoAmbientLightController = controller;
   styleBackground();
   if (!config.enabled) { stop(); return { ok: true, enabled: false }; }
@@ -3229,7 +3525,7 @@ const PAGE_APPLY_CODE = String.raw`return (() => {
 
 const PAGE_NAVIGATE_CODE = String.raw`return (() => {
   const controller = globalThis.__octoAmbientLightController;
-  if (!controller || controller.__octoAmbientLightBuild !== '1.0.1-fix12-shadow-root-layer') return false;
+  if (!controller || controller.__octoAmbientLightBuild !== '1.0.2-performance-optimized-20261208') return false;
   if (typeof controller.refresh === 'function') controller.refresh();
   return true;
 })()`;
